@@ -2683,47 +2683,212 @@ fn draw_queue_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
     areas.queue_offset = state.offset();
 }
 
+fn setting_row_icon(action_idx: usize, style: IconStyle) -> &'static str {
+    match (action_idx, style) {
+        (0, IconStyle::NerdFont) => "\u{f03d8}", // nf-md-palette
+        (0, IconStyle::Unicode) => "◐",
+        (1, IconStyle::NerdFont) => "\u{f005}", // fa-star
+        (1, IconStyle::Unicode) => "◈",
+        (2, IconStyle::NerdFont) => "\u{f02e9}", // nf-md-image
+        (2, IconStyle::Unicode) => "▣",
+        (3, IconStyle::NerdFont) => "\u{f021}", // fa-refresh / sync
+        (3, IconStyle::Unicode) => "⇄",
+        (6, IconStyle::NerdFont) => "\u{f01a5}", // nf-md-crown (Kugou VIP)
+        (6, IconStyle::Unicode) => "★",
+        (5, IconStyle::NerdFont) => "\u{f1c0}", // fa-database (cache cap)
+        (5, IconStyle::Unicode) => "⛁",
+        (4, IconStyle::NerdFont) => "\u{f1f8}", // fa-trash (clear cache)
+        (4, IconStyle::Unicode) => "×",
+        (_, IconStyle::NerdFont) => "\u{f07b}", // fa-folder
+        (_, IconStyle::Unicode) => "▤",
+    }
+}
+
+fn short_theme_label(mode: sonata_core::ThemeMode) -> &'static str {
+    match mode {
+        sonata_core::ThemeMode::Auto => "自动",
+        sonata_core::ThemeMode::Noctalia => "Noctalia",
+        sonata_core::ThemeMode::Mint => "薄荷",
+        sonata_core::ThemeMode::Ansi => "ANSI",
+    }
+}
+
+fn short_icon_style_label(style: IconStyle) -> &'static str {
+    match style {
+        IconStyle::NerdFont => "Nerd",
+        IconStyle::Unicode => "Unicode",
+    }
+}
+
+fn format_setting_left(icon: &str, label: &str, hotkey: &str, max_w: usize) -> String {
+    let icon_prefix = format!("{} ", icon);
+    let icon_w = icon_prefix.width();
+    let hotkey_suffix = if hotkey.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", hotkey)
+    };
+    let hotkey_w = hotkey_suffix.width();
+    let full = format!("{}{}{}", icon_prefix, label, hotkey_suffix);
+    if full.width() <= max_w {
+        return full;
+    }
+    let avail_label_w = max_w.saturating_sub(icon_w + hotkey_w);
+    let trimmed_label = truncate_to_width(label, avail_label_w).trim_end().to_string();
+    if trimmed_label.is_empty() {
+        format!("{}{}", icon_prefix, hotkey)
+    } else {
+        format!("{}{}{}", icon_prefix, trimmed_label, hotkey_suffix)
+    }
+}
+
 fn draw_cache_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAreas) {
-    let area = centered_rect(68, 60, frame.area());
+    let fa = frame.area();
+    let max_w = fa.width.saturating_sub(2).max(1);
+    let max_h = fa.height.saturating_sub(2).max(1);
+    let target_w = ((fa.width as u32 * 72) / 100) as u16;
+    let target_h = ((fa.height as u32 * 72) / 100) as u16;
+    let w = target_w.clamp(36.min(max_w), 76.min(max_w));
+    let h = target_h.clamp(20.min(max_h), 32.min(max_h));
+    let area = Rect::new(
+        fa.x + fa.width.saturating_sub(w) / 2,
+        fa.y + fa.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
     areas.cache_modal = area;
     let theme = &app.theme;
+
+    // Contextual detail/status line rendered directly in the modal's bottom footer bar.
+    let detail_line = match app.hovered_target {
+        Some(HoverTarget::CacheAction(0)) => {
+            format!("主题来源：{} · {}", app.theme_mode.label(), app.theme_source_label)
+        }
+        Some(HoverTarget::CacheAction(1)) => {
+            format!("图标模式：{}（切换回退兼容性）", app.icon_style.label())
+        }
+        Some(HoverTarget::CacheAction(2)) => {
+            if app.mpris_cover_art {
+                "MPRIS 封面已开启（同步系统媒体通知封面）".to_string()
+            } else {
+                "MPRIS 封面已关闭（节省流量）".to_string()
+            }
+        }
+        Some(HoverTarget::CacheAction(3)) => {
+            if app.cross_source_fallback {
+                "自动换源已开启（当前音源失败时尝试其他音源）".to_string()
+            } else {
+                "自动换源已关闭（仅使用当前音源）".to_string()
+            }
+        }
+        Some(HoverTarget::CacheAction(6)) => match app.kugou_vip_status.as_deref() {
+            Some(s) if !s.is_empty() => format!("酷狗概念版每日 VIP：{}", s),
+            _ => "酷狗概念版每日自动检查并领取听歌 VIP".to_string(),
+        },
+        Some(HoverTarget::CacheAction(5)) => {
+            if let Some(stats) = &app.cache_stats {
+                format!(
+                    "已缓存 {} 首 · {} 歌词 · {:.2} MB / {}",
+                    stats.audio_count,
+                    stats.lyrics_count,
+                    stats.total_mb(),
+                    format_cap_label(stats.cap_bytes)
+                )
+            } else {
+                String::new()
+            }
+        }
+        Some(HoverTarget::CacheAction(4)) => "点击或按 x 清空全部本地音频与歌词缓存".to_string(),
+        _ => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(s) = app.kugou_vip_status.as_deref() {
+                if !s.is_empty() {
+                    parts.push(format!("酷狗VIP: {}", s));
+                }
+            }
+            if let Some(stats) = &app.cache_stats {
+                parts.push(format!(
+                    "{} 首 · {} 歌词 · {:.2} MB",
+                    stats.audio_count,
+                    stats.lyrics_count,
+                    stats.total_mb()
+                ));
+            }
+            parts.join(" · ")
+        }
+    };
+    let footer_budget = area.width.saturating_sub(6) as usize;
+    let footer_text = if detail_line.is_empty() {
+        "Esc 关闭".to_string()
+    } else if detail_line.width() + 12 <= footer_budget {
+        format!("{} · Esc 关闭", detail_line)
+    } else {
+        detail_line
+    };
+
     let inner = draw_modern_modal(
         frame,
         area,
         "设置与缓存",
-        "t 主题 · i 图标 · g 封面 · f 换源 · v 酷狗VIP · a 加目录 · d 删目录 · r 扫描 · x 清空 · Esc",
+        &footer_text,
         theme,
     );
     areas.cache_modal_actions = [Rect::default(); 7];
     let buf = frame.buffer_mut();
 
+    let usable_w = inner.width.saturating_sub(2) as usize;
+    let left_x = inner.x + 1;
+    let row_step: u16 = if inner.height >= 23 { 2 } else { 1 };
     let mut row = inner.y.saturating_add(1);
+
     let draw_action_row = |buf: &mut ratatui::buffer::Buffer,
                            y: u16,
+                           action_idx: usize,
                            label: &str,
+                           hotkey: &str,
                            value: &str,
                            hovered: bool,
                            accent_val: bool| {
-        if y >= inner.y + inner.height {
+        if y >= inner.y + inner.height || usable_w == 0 {
             return Rect::default();
         }
         let rect = Rect::new(inner.x, y, inner.width, 1);
+        let bg = if hovered { theme.hover_bg } else { theme.surface_dim };
         if hovered {
             for x in rect.x..rect.x + rect.width {
-                buf[(x, y)].set_symbol(" ").set_style(Style::default().bg(theme.hover_bg));
+                buf[(x, y)].set_symbol(" ").set_style(Style::default().bg(bg));
             }
         }
-        let bg = if hovered { theme.hover_bg } else { theme.surface_dim };
+        let icon = setting_row_icon(action_idx, app.icon_style);
+        let val_w = value.width();
+        let max_left_w = usable_w.saturating_sub(val_w + 1);
+        let left_text = format_setting_left(icon, label, hotkey, max_left_w);
+
+        let icon_prefix = format!("{} ", icon);
+        let icon_w = icon_prefix.width() as u16;
+        let icon_color = if accent_val { theme.accent } else { theme.text_muted };
         buf.set_string(
-            inner.x + 1,
+            left_x,
             y,
-            label,
+            &icon_prefix,
+            Style::default().fg(icon_color).bg(bg),
+        );
+        let rest_left = left_text.strip_prefix(&icon_prefix).unwrap_or(&left_text);
+        let rest_max = usable_w.saturating_sub(icon_w as usize + val_w + 1);
+        buf.set_stringn(
+            left_x + icon_w,
+            y,
+            rest_left,
+            rest_max,
             Style::default().fg(theme.text_muted).bg(bg),
         );
-        buf.set_string(
-            inner.x + 14,
+
+        let val_x = left_x + usable_w.saturating_sub(val_w) as u16;
+        buf.set_stringn(
+            val_x,
             y,
             value,
+            val_w.min(usable_w),
             Style::default()
                 .fg(if accent_val { theme.accent } else { theme.text })
                 .bg(bg)
@@ -2733,103 +2898,113 @@ fn draw_cache_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
     };
 
     // Action 0: Theme Mode
-    let theme_val = format!("{}  ({})", app.theme_mode.label(), app.theme_source_label);
     areas.cache_modal_actions[0] = draw_action_row(
         buf,
         row,
-        "界面主题 [t]",
-        &theme_val,
+        0,
+        "界面主题",
+        "[t]",
+        short_theme_label(app.theme_mode),
         app.hovered_target == Some(HoverTarget::CacheAction(0)),
         true,
     );
-    row = row.saturating_add(2);
+    row = row.saturating_add(row_step);
 
     // Action 1: Icon Style
     areas.cache_modal_actions[1] = draw_action_row(
         buf,
         row,
-        "图标风格 [i]",
-        app.icon_style.label(),
+        1,
+        "图标风格",
+        "[i]",
+        short_icon_style_label(app.icon_style),
         app.hovered_target == Some(HoverTarget::CacheAction(1)),
         true,
     );
-    row = row.saturating_add(2);
+    row = row.saturating_add(row_step);
 
     // Action 2: MPRIS cover
     areas.cache_modal_actions[2] = draw_action_row(
         buf,
         row,
-        "MPRIS 封面[g]",
-        if app.mpris_cover_art { "开启" } else { "关闭" },
+        2,
+        "MPRIS 封面",
+        "[g]",
+        if app.mpris_cover_art { "开" } else { "关" },
         app.hovered_target == Some(HoverTarget::CacheAction(2)),
         app.mpris_cover_art,
     );
-    row = row.saturating_add(2);
+    row = row.saturating_add(row_step);
 
     // Action 3: Cross-source fallback (MusicFree-style)
     areas.cache_modal_actions[3] = draw_action_row(
         buf,
         row,
-        "自动换源  [f]",
-        if app.cross_source_fallback { "开启 (失败时尝试其他音源)" } else { "关闭" },
+        3,
+        "自动换源",
+        "[f]",
+        if app.cross_source_fallback { "开" } else { "关" },
         app.hovered_target == Some(HoverTarget::CacheAction(3)),
         app.cross_source_fallback,
     );
-    row = row.saturating_add(2);
+    row = row.saturating_add(row_step);
 
     // Action 6: Kugou Concept Edition daily VIP auto-claim
-    let vip_base = if app.kugou_auto_claim_daily_vip { "开启" } else { "关闭" };
-    let vip_val = match app.kugou_vip_status.as_deref() {
-        Some(s) if !s.is_empty() => format!("{} ({})", vip_base, s),
-        _ => vip_base.to_string(),
-    };
     areas.cache_modal_actions[6] = draw_action_row(
         buf,
         row,
-        "酷狗VIP领 [v]",
-        &vip_val,
+        6,
+        "酷狗VIP领",
+        "[v]",
+        if app.kugou_auto_claim_daily_vip { "开" } else { "关" },
         app.hovered_target == Some(HoverTarget::CacheAction(6)),
         app.kugou_auto_claim_daily_vip,
     );
-    row = row.saturating_add(2);
+    row = row.saturating_add(row_step);
 
     if let Some(stats) = &app.cache_stats {
         if row < inner.y + inner.height {
-            let cap_info = format!(
-                "{} 首 · {} 歌词 · {:.2} MB / {}  [←/→]",
-                stats.audio_count,
-                stats.lyrics_count,
-                stats.total_mb(),
-                format_cap_label(stats.cap_bytes)
-            );
+            let cap_label = format_cap_label(stats.cap_bytes);
             areas.cache_modal_actions[5] = draw_action_row(
                 buf,
                 row,
+                5,
                 "缓存上限",
-                &cap_info,
+                "[←/→]",
+                &cap_label,
                 app.hovered_target == Some(HoverTarget::CacheAction(5)),
                 true,
             );
-            row = row.saturating_add(2);
+            row = row.saturating_add(row_step);
         }
         // Action 4: Clear cache
         areas.cache_modal_actions[4] = draw_action_row(
             buf,
             row,
-            "清理操作 [x]",
-            "点击清空全部本地缓存",
+            4,
+            "清理缓存",
+            "[x]",
+            "清理",
             app.hovered_target == Some(HoverTarget::CacheAction(4)),
             false,
         );
-        row = row.saturating_add(2);
+        // Clean blank line directly between 清理缓存 [x] and 本地音乐目录.
+        row = row.saturating_add(if inner.height >= 16 { 2 } else { 1 });
     }
 
     // Local music directories section
     if row < inner.y + inner.height {
-        buf.set_string(
-            inner.x + 1,
+        let dir_icon = setting_row_icon(usize::MAX, app.icon_style);
+        let dir_title = format!(
+            "{} 本地音乐目录 ({})  [a 添加 · d 移除 · r 扫描]",
+            dir_icon,
+            app.local_music_dirs.len()
+        );
+        buf.set_stringn(
+            left_x,
             row,
-            format!("本地音乐目录 ({})  [a 添加 · d 移除 · r 立即扫描]", app.local_music_dirs.len()),
+            dir_title,
+            usable_w,
             Style::default().fg(theme.accent).bg(theme.surface_dim).add_modifier(Modifier::BOLD),
         );
         row = row.saturating_add(1);
@@ -2846,10 +3021,11 @@ fn draw_cache_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
         row = row.saturating_add(1);
     }
     if app.local_music_dirs.is_empty() && row < inner.y + inner.height {
-        buf.set_string(
+        buf.set_stringn(
             inner.x + 2,
             row,
             "（未添加目录 — 按 a 手动添加，不自动扫描 ~/Music）",
+            inner.width.saturating_sub(3) as usize,
             Style::default().fg(theme.text_muted).bg(theme.surface_dim),
         );
     } else {
@@ -3919,8 +4095,8 @@ mod tests {
         let stext = buffer_text_compact(t_set.backend().buffer());
         assert!(!stext.contains("列表序号"), "Settings modal must not render 列表序号");
         assert!(!stext.contains("1-4序号"), "Settings footer must not contain 1-4 序号");
-        assert!(stext.contains("f换源"), "Settings footer must show f 换源");
-        assert!(stext.contains("a加目录"), "Settings footer must show a 加目录");
+        assert!(!stext.contains("t主题·i图标"), "Settings footer must not show redundant hotkey list");
+        assert!(stext.contains("Esc关闭"), "Settings footer must show Esc 关闭 when room permits");
         app.close_cache_modal();
 
         // 2. Search modal footer: no PgUp/PgDn, and fg is theme.text_muted (not ACCENT_GREEN)
@@ -4357,5 +4533,138 @@ mod tests {
         assert!(text.contains("\u{f001}"), "NetEase note NF icon missing in source modal");
         assert!(text.contains("\u{f07b}"), "Local folder NF icon missing in source modal");
         assert!(!text.contains("\x1b_G"), "Must never emit Kitty graphics escapes");
+    }
+
+    #[test]
+    fn v198_settings_modal_icons_spacing_label_and_footer() {
+        let mut app = AppState::default();
+        app.show_cache_modal = true;
+        app.kugou_vip_status = Some("今日已领·已升级".into());
+        app.cache_stats = Some(sonata_core::CacheStats {
+            path: std::path::PathBuf::from("/tmp/cache"),
+            audio_count: 12,
+            lyrics_count: 8,
+            total_bytes: 45_000_000,
+            cap_bytes: 4 * 1024 * 1024 * 1024,
+        });
+
+        for style in [IconStyle::NerdFont, IconStyle::Unicode] {
+            app.icon_style = style;
+            for (w, h) in [(100u16, 36u16), (44u16, 28u16)] {
+                let backend = TestBackend::new(w, h);
+                let mut terminal = Terminal::new(backend).unwrap();
+                let mut areas = LayoutAreas::default();
+                let snap = AudioSnapshot::default();
+                terminal
+                    .draw(|f| {
+                        areas = draw(f, &app, &snap, 0.8);
+                    })
+                    .unwrap();
+                let buf = terminal.backend().buffer();
+                let row_text = |rect: Rect| -> String {
+                    let mut out = String::new();
+                    let mut x = rect.x;
+                    let end = rect.x + rect.width;
+                    while x < end {
+                        let sym = buf[(x, rect.y)].symbol();
+                        out.push_str(sym);
+                        x = x.saturating_add(sym.width().max(1) as u16);
+                    }
+                    out
+                };
+
+                let checks = [
+                    (0usize, "[t]", "自动"),
+                    (1usize, "[i]", short_icon_style_label(style)),
+                    (2usize, "[g]", "开"),
+                    (3usize, "[f]", "开"),
+                    (6usize, "[v]", "开"),
+                    (5usize, "[←/→]", "4 GB"),
+                    (4usize, "[x]", "清理"),
+                ];
+                // Verify Action 4 label renamed to 清理缓存
+                let clear_text = row_text(areas.cache_modal_actions[4]);
+                assert!(
+                    clear_text.contains("清理缓存"),
+                    "Action 4 must be labeled 清理缓存, got: {:?}",
+                    clear_text
+                );
+                // Verify verified NF v3 codepoints for palette, image, and crown
+                if style == IconStyle::NerdFont {
+                    assert_eq!(setting_row_icon(0, style), "\u{f03d8}");
+                    assert_eq!(setting_row_icon(2, style), "\u{f02e9}");
+                    assert_eq!(setting_row_icon(6, style), "\u{f01a5}");
+                }
+                // Verify footer is concise and never truncated with "..."
+                let footer_y = areas.cache_modal.y + areas.cache_modal.height.saturating_sub(1);
+                let footer_text = row_text(Rect::new(areas.cache_modal.x, footer_y, areas.cache_modal.width, 1));
+                if w >= 80 {
+                    assert!(
+                        !footer_text.contains("...") && !footer_text.contains('…'),
+                        "Settings footer must not truncate at {}x{}: {:?}",
+                        w, h, footer_text
+                    );
+                }
+                assert!(
+                    footer_text.contains("酷狗VIP: 今日已领"),
+                    "Settings footer must show dynamic detail/status at {}x{}: {:?}",
+                    w, h, footer_text
+                );
+                // Verify 1 blank line immediately below 清理缓存 followed directly by 本地音乐目录
+                if h >= 30 {
+                    let below_y = areas.cache_modal_actions[4].y + 1;
+                    let below_text = row_text(Rect::new(
+                        areas.cache_modal.x + 1,
+                        below_y,
+                        areas.cache_modal.width.saturating_sub(2),
+                        1,
+                    ));
+                    assert!(
+                        below_text.trim().is_empty(),
+                        "Expected blank breathing line below 清理缓存, got: {:?}",
+                        below_text
+                    );
+                    let dir_line = row_text(Rect::new(
+                        areas.cache_modal.x + 1,
+                        below_y + 1,
+                        areas.cache_modal.width.saturating_sub(2),
+                        1,
+                    ));
+                    assert!(
+                        dir_line.contains("本地音乐目录"),
+                        "Expected 本地音乐目录 right after blank line, got: {:?}",
+                        dir_line
+                    );
+                }
+                for (idx, hotkey, val) in checks {
+                    let r = areas.cache_modal_actions[idx];
+                    assert!(r.width > 0, "action {} must be visible at {}x{}", idx, w, h);
+                    let text = row_text(r);
+                    let icon = setting_row_icon(idx, style);
+                    assert!(
+                        text.contains(icon),
+                        "row {} missing icon {:?} at {}x{} ({:?}): {:?}",
+                        idx, icon, w, h, style, text
+                    );
+                    assert!(
+                        text.contains(hotkey),
+                        "row {} clipped hotkey {} at {}x{}: {:?}",
+                        idx, hotkey, w, h, text
+                    );
+                    assert!(
+                        text.contains(val),
+                        "row {} clipped value {} at {}x{}: {:?}",
+                        idx, val, w, h, text
+                    );
+                    // Must have at least 1 space gap between hotkey and right-aligned value
+                    let after_hk = text.split(hotkey).nth(1).unwrap_or("");
+                    assert!(
+                        after_hk.starts_with(' '),
+                        "row {} missing gap after {} at {}x{}: {:?}",
+                        idx, hotkey, w, h, text
+                    );
+                }
+            }
+        }
     }
 }

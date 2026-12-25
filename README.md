@@ -4,7 +4,7 @@
 
 **轻量、纯 Rust 的跨平台终端音乐播放器 — 整合网易云音乐、酷狗概念版与本地音乐。**
 
-[![Version](https://img.shields.io/badge/version-v1.9.6-58a6ff?style=flat-square)](https://github.com/lentikr/sonata-tui/releases)
+[![Version](https://img.shields.io/badge/version-v1.9.7-58a6ff?style=flat-square)](https://github.com/lentikr/sonata-tui/releases)
 [![Rust](https://img.shields.io/badge/rust-pure%20Rust-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-8957e5?style=flat-square)](#安装与构建)
