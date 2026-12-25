@@ -153,6 +153,88 @@ enum BgEvent {
     Error(String),
 }
 
+const KUGOU_VIP_ROLLOVER_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const KUGOU_VIP_TRANSIENT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+#[derive(Debug, Default)]
+struct KugouVipClaimGuard {
+    in_flight: bool,
+    risk_blocked_day: Option<String>,
+    transient_retry_after: Option<(String, std::time::Instant)>,
+    last_checked_at: Option<std::time::Instant>,
+}
+
+impl KugouVipClaimGuard {
+    fn can_auto_claim(
+        &self,
+        sessions: &SessionStore,
+        beijing_today: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.in_flight || !sessions.should_auto_claim_kugou_vip(beijing_today) {
+            return false;
+        }
+        if self.risk_blocked_day.as_deref() == Some(beijing_today) {
+            return false;
+        }
+        if let Some((ref day, retry_after)) = self.transient_retry_after {
+            if day == beijing_today && now < retry_after {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn should_poll_rollover(
+        &mut self,
+        sessions: &SessionStore,
+        beijing_today: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        if let Some(last) = self.last_checked_at {
+            if now.duration_since(last) < KUGOU_VIP_ROLLOVER_CHECK_INTERVAL {
+                return false;
+            }
+        }
+        self.last_checked_at = Some(now);
+        self.can_auto_claim(sessions, beijing_today, now)
+    }
+
+    fn mark_started(&mut self, now: std::time::Instant) {
+        self.in_flight = true;
+        self.last_checked_at = Some(now);
+    }
+
+    fn clear_cooldowns(&mut self) {
+        self.risk_blocked_day = None;
+        self.transient_retry_after = None;
+    }
+
+    fn record_outcome(
+        &mut self,
+        outcome: &sonata_provider_kugou_lite::DailyVipOutcome,
+        beijing_today: &str,
+        now: std::time::Instant,
+    ) {
+        self.in_flight = false;
+        match outcome {
+            sonata_provider_kugou_lite::DailyVipOutcome::Claimed { .. }
+            | sonata_provider_kugou_lite::DailyVipOutcome::AlreadyClaimed { .. } => {
+                self.risk_blocked_day = None;
+                self.transient_retry_after = None;
+            }
+            sonata_provider_kugou_lite::DailyVipOutcome::RiskControl { .. } => {
+                self.risk_blocked_day = Some(beijing_today.to_string());
+                self.transient_retry_after = None;
+            }
+            sonata_provider_kugou_lite::DailyVipOutcome::Failed { .. } => {
+                self.transient_retry_after =
+                    Some((beijing_today.to_string(), now + KUGOU_VIP_TRANSIENT_COOLDOWN));
+            }
+        }
+    }
+}
+
 fn spawn_kugou_daily_vip_check(
     kugou: Arc<KugouLiteProvider>,
     tx: mpsc::UnboundedSender<BgEvent>,
@@ -317,13 +399,19 @@ async fn run_app(
         }
     }
 
+    let mut kugou_vip_guard = KugouVipClaimGuard::default();
     spawn_load_charts(app.provider_filter, kugou.clone(), netease.clone(), tx.clone());
-    if sessions.should_auto_claim_kugou_vip(&sonata_provider_kugou_lite::beijing_today()) {
-        spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
-    } else if !sessions.kugou_vip_last_claimed_date.is_empty()
-        && sessions.kugou_vip_last_claimed_date == sonata_provider_kugou_lite::beijing_today()
     {
-        app.kugou_vip_status = Some("今日已领".into());
+        let today = sonata_provider_kugou_lite::beijing_today();
+        let now = std::time::Instant::now();
+        if kugou_vip_guard.can_auto_claim(&sessions, &today, now) {
+            kugou_vip_guard.mark_started(now);
+            spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+        } else if !sessions.kugou_vip_last_claimed_date.is_empty()
+            && sessions.kugou_vip_last_claimed_date == today
+        {
+            app.kugou_vip_status = Some("今日已领".into());
+        }
     }
 
     loop {
@@ -391,6 +479,12 @@ async fn run_app(
         tokio::select! {
             _ = tick.tick() => {
                 sync_active_account_name(&mut app, &sessions);
+                let today = sonata_provider_kugou_lite::beijing_today();
+                let now = std::time::Instant::now();
+                if kugou_vip_guard.should_poll_rollover(&sessions, &today, now) {
+                    kugou_vip_guard.mark_started(now);
+                    spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+                }
                 if matches!(
                     app.theme_mode,
                     sonata_core::ThemeMode::Auto | sonata_core::ThemeMode::Noctalia
@@ -560,12 +654,14 @@ async fn run_app(
                                     sessions.set(modal.provider, ps);
                                     let _ = sessions.save_default();
                                     app.status_message = format!("{} 登录成功，会话已保存", modal.provider.display_name());
-                                    if is_kugou
-                                        && sessions.should_auto_claim_kugou_vip(
-                                            &sonata_provider_kugou_lite::beijing_today(),
-                                        )
-                                    {
-                                        spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+                                    if is_kugou {
+                                        kugou_vip_guard.clear_cooldowns();
+                                        let today = sonata_provider_kugou_lite::beijing_today();
+                                        let now = std::time::Instant::now();
+                                        if kugou_vip_guard.can_auto_claim(&sessions, &today, now) {
+                                            kugou_vip_guard.mark_started(now);
+                                            spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -586,7 +682,13 @@ async fn run_app(
                         let _ = app.local_library.save(&local_lib_path);
                         app.set_status(format!("已去重添加 {} 首曲目到「{}」", added, target_playlist_name));
                     }
-                    BgEvent::KugouDailyVipResult(outcome) => match outcome {
+                    BgEvent::KugouDailyVipResult(outcome) => {
+                        kugou_vip_guard.record_outcome(
+                            &outcome,
+                            &sonata_provider_kugou_lite::beijing_today(),
+                            std::time::Instant::now(),
+                        );
+                        match outcome {
                         sonata_provider_kugou_lite::DailyVipOutcome::Claimed { day, upgraded } => {
                             sessions.kugou_vip_last_claimed_date = day;
                             let _ = sessions.save_default();
@@ -611,14 +713,25 @@ async fn run_app(
                             app.kugou_vip_status = Some("领取失败".into());
                             app.set_status(format!("酷狗每日 VIP 领取失败: {}", message));
                         }
-                    },
+                        }
+                    }
                     BgEvent::Error(err) => app.status_message = format!("错误: {}", err),
                 }
             }
             Some(Ok(ev)) = events.next() => {
                 let key = match ev {
                     Event::Mouse(mouse) => {
+                        let was_kugou_vip = app.kugou_auto_claim_daily_vip;
                         handle_mouse_event(&mut app, mouse, &mut sessions, &kugou, &netease, &player, &mut cache, &local_lib_path, &tx);
+                        if !was_kugou_vip && app.kugou_auto_claim_daily_vip {
+                            kugou_vip_guard.clear_cooldowns();
+                            let today = sonata_provider_kugou_lite::beijing_today();
+                            let now = std::time::Instant::now();
+                            if kugou_vip_guard.can_auto_claim(&sessions, &today, now) {
+                                kugou_vip_guard.mark_started(now);
+                                spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+                            }
+                        }
                         continue;
                     }
                     Event::Key(k) => k,
@@ -645,13 +758,14 @@ async fn run_app(
                 } else if app.show_cache_modal {
                     let was_kugou_vip = app.kugou_auto_claim_daily_vip;
                     handle_cache_modal_key(&mut app, key.code, key.modifiers, &mut sessions, &mut cache, &mut theme_watch);
-                    if !was_kugou_vip
-                        && app.kugou_auto_claim_daily_vip
-                        && sessions.should_auto_claim_kugou_vip(
-                            &sonata_provider_kugou_lite::beijing_today(),
-                        )
-                    {
-                        spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+                    if !was_kugou_vip && app.kugou_auto_claim_daily_vip {
+                        kugou_vip_guard.clear_cooldowns();
+                        let today = sonata_provider_kugou_lite::beijing_today();
+                        let now = std::time::Instant::now();
+                        if kugou_vip_guard.can_auto_claim(&sessions, &today, now) {
+                            kugou_vip_guard.mark_started(now);
+                            spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+                        }
                     }
                 } else if app.playlist_modal.is_some() {
                     handle_playlist_modal_key(&mut app, key.code, key.modifiers, &local_lib_path, &kugou, &netease, &tx);
@@ -2920,18 +3034,9 @@ fn handle_mouse_event(
                             }
                         }
                         6 => {
-                            let was_enabled = app.kugou_auto_claim_daily_vip;
                             app.toggle_kugou_auto_claim_daily_vip();
                             sessions.kugou_auto_claim_daily_vip = app.kugou_auto_claim_daily_vip;
                             let _ = sessions.save_default();
-                            if !was_enabled
-                                && app.kugou_auto_claim_daily_vip
-                                && sessions.should_auto_claim_kugou_vip(
-                                    &sonata_provider_kugou_lite::beijing_today(),
-                                )
-                            {
-                                spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
-                            }
                         }
                         _ => {}
                     }
@@ -3974,5 +4079,116 @@ mod fullscreen_tests {
         assert_eq!(pl.tracks[1].provider, ProviderId::KugouLite);
         assert_eq!(pl.tracks[2].provider, ProviderId::Local);
         assert_eq!(SidebarMode::Local.label(), "歌单");
+    }
+}
+
+#[cfg(test)]
+mod kugou_vip_rollover_tests {
+    use super::*;
+    use sonata_provider_kugou_lite::DailyVipOutcome;
+
+    fn logged_in_sessions(last_claimed: &str) -> SessionStore {
+        let mut s = SessionStore::default();
+        s.kugou_auto_claim_daily_vip = true;
+        s.kugou_vip_last_claimed_date = last_claimed.to_string();
+        s.set(
+            ProviderId::KugouLite,
+            ProviderSession {
+                cookie: "token=test".into(),
+                user_id: Some("1001".into()),
+                user_name: None,
+                token: Some("test".into()),
+                extra: Default::default(),
+            },
+        );
+        s
+    }
+
+    #[test]
+    fn rollover_skips_same_day_and_triggers_after_beijing_midnight() {
+        let mut guard = KugouVipClaimGuard::default();
+        let now = std::time::Instant::now();
+        let sessions = logged_in_sessions("2026-12-25");
+
+        // Same day already claimed -> skip
+        assert!(!guard.should_poll_rollover(&sessions, "2026-12-25", now));
+        // Before 60s elapsed -> still rate-limited
+        assert!(!guard.should_poll_rollover(
+            &sessions,
+            "2026-12-26",
+            now + std::time::Duration::from_secs(30)
+        ));
+        // After 60s elapsed on new Beijing day -> triggers!
+        assert!(guard.should_poll_rollover(
+            &sessions,
+            "2026-12-26",
+            now + KUGOU_VIP_ROLLOVER_CHECK_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn in_flight_prevents_concurrent_claims() {
+        let mut guard = KugouVipClaimGuard::default();
+        let now = std::time::Instant::now();
+        let sessions = logged_in_sessions("");
+
+        assert!(guard.can_auto_claim(&sessions, "2026-12-25", now));
+        guard.mark_started(now);
+        assert!(!guard.can_auto_claim(&sessions, "2026-12-25", now));
+        assert!(!guard.can_auto_claim(&sessions, "2026-12-26", now));
+    }
+
+    #[test]
+    fn risk_control_blocks_same_day_and_clears_on_next_day_or_manual_toggle() {
+        let mut guard = KugouVipClaimGuard::default();
+        let now = std::time::Instant::now();
+        let sessions = logged_in_sessions("");
+
+        guard.mark_started(now);
+        guard.record_outcome(
+            &DailyVipOutcome::RiskControl { message: "20028".into() },
+            "2026-12-25",
+            now,
+        );
+        // Same day blocked even hours later
+        assert!(!guard.can_auto_claim(
+            &sessions,
+            "2026-12-25",
+            now + std::time::Duration::from_secs(3600 * 6)
+        ));
+        // Next Beijing day allowed
+        assert!(guard.can_auto_claim(&sessions, "2026-12-26", now));
+        // Manual toggle clears cooldown immediately
+        guard.clear_cooldowns();
+        assert!(guard.can_auto_claim(&sessions, "2026-12-25", now));
+    }
+
+    #[test]
+    fn transient_failure_respects_cooldown_and_manual_clear() {
+        let mut guard = KugouVipClaimGuard::default();
+        let now = std::time::Instant::now();
+        let sessions = logged_in_sessions("");
+
+        guard.mark_started(now);
+        guard.record_outcome(
+            &DailyVipOutcome::Failed { message: "timeout".into() },
+            "2026-12-25",
+            now,
+        );
+        // Within 30-min cooldown -> skip
+        assert!(!guard.can_auto_claim(
+            &sessions,
+            "2026-12-25",
+            now + std::time::Duration::from_secs(60 * 10)
+        ));
+        // After cooldown -> retry allowed
+        assert!(guard.can_auto_claim(
+            &sessions,
+            "2026-12-25",
+            now + KUGOU_VIP_TRANSIENT_COOLDOWN
+        ));
+        // Manual clear allows immediate retry before cooldown
+        guard.clear_cooldowns();
+        assert!(guard.can_auto_claim(&sessions, "2026-12-25", now));
     }
 }
