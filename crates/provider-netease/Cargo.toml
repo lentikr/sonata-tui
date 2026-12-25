@@ -1,0 +1,26 @@
+[package]
+name = "sonata-provider-netease"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+ecb.workspace = true
+flate2.workspace = true
+hmac.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sonata-core = { path = "../core" }
+tokio.workspace = true
+urlencoding.workspace = true
+x25519-dalek.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

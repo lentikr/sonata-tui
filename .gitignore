@@ -1,0 +1,29 @@
+# Build artifacts
+/target
+target/
+
+# Release archives
+*.tar.gz
+*.zip
+*.part
+
+# Local runtime state & credentials
+sessions.json
+kugou_device.json
+playback_state.json
+local_library.json
+cache/
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

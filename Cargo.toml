@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/provider-kugou-lite",
+    "crates/provider-netease",
+    "crates/provider-local",
+    "crates/audio",
+    "crates/tui",
+]
+
+[workspace.package]
+version = "1.9.3"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+aes = "0.8"
+aes-gcm = "0.10"
+base64 = "0.22"
+ecb = "0.1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hmac = "0.12"
+sha2 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+cpal = "0.15"
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = "5"
+futures = "0.3"
+md-5 = "0.10"
+qrcode = "0.14"
+rand = "0.8"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies"] }
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lofty = "0.22"
+symphonia = { version = "0.5", features = ["mp3", "mpa", "flac", "aac", "alac", "ogg", "wav", "aiff", "caf", "isomp4", "vorbis", "mkv", "pcm", "adpcm"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+ib-pinyin = "0.3"
+unicode-width = "0.2"
+urlencoding = "2"

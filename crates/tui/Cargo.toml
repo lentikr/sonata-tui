@@ -1,0 +1,33 @@
+[package]
+name = "sonata-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sonata-tui"
+path = "src/main.rs"
+
+[features]
+default = ["audio-output", "mpris"]
+mpris = ["dep:mpris-server"]
+audio-output = ["sonata-audio/audio-output"]
+
+[dependencies]
+serde_json.workspace = true
+dirs.workspace = true
+anyhow.workspace = true
+crossterm.workspace = true
+futures.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+sonata-audio = { path = "../audio", default-features = false }
+sonata-core = { path = "../core" }
+sonata-provider-kugou-lite = { path = "../provider-kugou-lite" }
+sonata-provider-netease = { path = "../provider-netease" }
+sonata-provider-local = { path = "../provider-local" }
+tokio.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mpris-server = { version = "0.9", optional = true }
