@@ -2704,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "sonata-audio"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "cpal",
  "reqwest",
@@ -2716,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "sonata-core"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "async-trait",
  "dirs",
@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "sonata-provider-kugou-lite"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "sonata-provider-local"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "async-trait",
  "lofty",
@@ -2757,7 +2757,7 @@ dependencies = [
 
 [[package]]
 name = "sonata-provider-netease"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "sonata-tui"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "anyhow",
  "crossterm",

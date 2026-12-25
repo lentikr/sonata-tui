@@ -724,4 +724,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn v194_local_tracks_bind_distinct_ids_and_sidecar_lrc() {
+        let dir = std::env::temp_dir().join(format!("sonata_local_v194_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("斯德哥尔摩情人.mp3");
+        let b = dir.join("让我留在你身边.mp3");
+        std::fs::write(&a, b"").unwrap();
+        std::fs::write(&b, b"").unwrap();
+        std::fs::write(dir.join("斯德哥尔摩情人.lrc"), "[00:00.00]斯德哥尔摩情人").unwrap();
+        std::fs::write(dir.join("让我留在你身边.lrc"), "[00:00.00]让我留在你身边").unwrap();
+
+        let la = LocalProvider::read_lyrics_for_path(&a);
+        let lb = LocalProvider::read_lyrics_for_path(&b);
+        assert_eq!(la.len(), 1);
+        assert_eq!(lb.len(), 1);
+        assert_eq!(la[0].text, "斯德哥尔摩情人");
+        assert_eq!(lb[0].text, "让我留在你身边");
+        assert_ne!(a.to_string_lossy(), b.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

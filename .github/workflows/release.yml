@@ -48,7 +48,7 @@ jobs:
           (cd dist/stage && zip -9 ../sonata-tui.zip sonata-tui README.md LICENSE)
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64
           path: |
@@ -91,7 +91,7 @@ jobs:
           (cd dist/stage && zip -9 ../sonata-tui-windows-x86_64.zip sonata-tui.exe README.md LICENSE)
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64
           path: dist/sonata-tui-windows-x86_64.zip
@@ -103,13 +103,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
       - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |

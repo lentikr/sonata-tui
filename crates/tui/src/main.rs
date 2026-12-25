@@ -133,12 +133,18 @@ enum BgEvent {
     AlbumsLoaded { artist_name: String, albums: Vec<Album> },
     SearchLoaded(PagedResult<SearchItem>),
     TrackStarted {
+        generation: u64,
         track: Track,
         pending_queue: Option<(Vec<Track>, usize)>,
         lyrics: Option<Vec<LyricLine>>,
         status: String,
     },
-    LyricsLoaded(Vec<LyricLine>),
+    LyricsLoaded {
+        generation: u64,
+        provider: ProviderId,
+        track_id: String,
+        lines: Vec<LyricLine>,
+    },
     QrStarted(QrSession),
     QrPolled(QrPollResult),
     NeteaseSessionRefreshed(ProviderSession),
@@ -499,13 +505,15 @@ async fn run_app(
                     BgEvent::SearchLoaded(res) => {
                         app.apply_search_page(res);
                     }
-                    BgEvent::TrackStarted { track, pending_queue, lyrics, status } => {
-                        app.commit_started_track(track, pending_queue, lyrics, status);
-                        let pos = player.snapshot().position_ms;
-                        let _ = app.snapshot_playback_state(pos).save_default();
+                    BgEvent::TrackStarted { generation, track, pending_queue, lyrics, status } => {
+                        if app.should_accept_started_track(generation) {
+                            app.commit_started_track(track, pending_queue, lyrics, status);
+                            let pos = player.snapshot().position_ms;
+                            let _ = app.snapshot_playback_state(pos).save_default();
+                        }
                     }
-                    BgEvent::LyricsLoaded(lines) => {
-                        app.lyrics = lines;
+                    BgEvent::LyricsLoaded { generation, provider, track_id, lines } => {
+                        app.apply_lyrics_if_current(generation, provider, &track_id, lines);
                     }
                     BgEvent::QrStarted(sess) => {
                         if let Some(modal) = &mut app.qr_modal {
@@ -2376,7 +2384,10 @@ fn play_track_at(
     let netease_clone = netease.clone();
     let cross_enabled = app.cross_source_fallback;
     let quality = app.quality;
-    // Do NOT overwrite `now_playing`, `queue_index`, or `lyrics` until stream resolves successfully!
+    let playback_gen = app.next_playback_generation();
+    // Immediately clear stale lyrics so the previous song's lyrics never linger while loading.
+    app.lyrics.clear();
+    app.lyric_scroll_pos = 0.0;
     app.status_message = format!("正在解析 [{}] {} ...", quality.short_label(), track.title);
 
     let player_clone = player.clone();
@@ -2561,8 +2572,14 @@ fn play_track_at(
         }
 
         // Only now commit `now_playing` + `queue_index`, then load lyrics for the confirmed track.
-        let cached_lyrics = c_audio.get_lyrics(track.provider, &track.id);
+        // Local tracks always read directly from disk (sidecar .lrc / embedded tag) to avoid stale cache.
+        let cached_lyrics = if track.provider == ProviderId::Local {
+            None
+        } else {
+            c_audio.get_lyrics(track.provider, &track.id)
+        };
         let _ = tx_play.send(BgEvent::TrackStarted {
+            generation: playback_gen,
             track: track.clone(),
             pending_queue,
             lyrics: cached_lyrics.clone().or_else(|| Some(Vec::new())),
@@ -2572,13 +2589,27 @@ fn play_track_at(
         if cached_lyrics.is_none() {
             let primary_lines = provider.lyrics(&track).await.ok().unwrap_or_default();
             if !primary_lines.is_empty() {
-                let _ = c_audio.put_lyrics(track.provider, &track.id, &primary_lines);
-                let _ = tx_play.send(BgEvent::LyricsLoaded(primary_lines));
+                if track.provider != ProviderId::Local {
+                    let _ = c_audio.put_lyrics(track.provider, &track.id, &primary_lines);
+                }
+                let _ = tx_play.send(BgEvent::LyricsLoaded {
+                    generation: playback_gen,
+                    provider: track.provider,
+                    track_id: track.id.clone(),
+                    lines: primary_lines,
+                });
             } else if lyrics_track.provider != track.provider || lyrics_track.id != track.id {
                 if let Ok(alt_lines) = lyrics_provider.lyrics(&lyrics_track).await {
                     if !alt_lines.is_empty() {
-                        let _ = c_audio.put_lyrics(track.provider, &track.id, &alt_lines);
-                        let _ = tx_play.send(BgEvent::LyricsLoaded(alt_lines));
+                        if track.provider != ProviderId::Local {
+                            let _ = c_audio.put_lyrics(track.provider, &track.id, &alt_lines);
+                        }
+                        let _ = tx_play.send(BgEvent::LyricsLoaded {
+                            generation: playback_gen,
+                            provider: track.provider,
+                            track_id: track.id.clone(),
+                            lines: alt_lines,
+                        });
                     }
                 }
             }

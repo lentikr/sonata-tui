@@ -665,6 +665,7 @@ pub struct AppState {
     pub restored_position_ms: u64,
     pub pending_resume_seek_ms: Option<u64>,
     pub lyrics: Vec<LyricLine>,
+    pub playback_generation: u64,
     pub show_nums_sidebar: bool,
     pub show_nums_main: bool,
     pub show_nums_search: bool,
@@ -791,6 +792,7 @@ impl Default for AppState {
             restored_position_ms: 0,
             pending_resume_seek_ms: None,
             lyrics: Vec::new(),
+            playback_generation: 0,
             show_nums_sidebar: true,
             show_nums_main: true,
             show_nums_search: true,
@@ -2509,6 +2511,42 @@ impl AppState {
 
     /// Commits a track to `now_playing` / `queue` / `lyrics` ONLY after stream resolution succeeds,
     /// ensuring failed resolves leave the currently playing track & lyrics intact.
+    pub fn next_playback_generation(&mut self) -> u64 {
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+        self.playback_generation
+    }
+
+    pub fn should_accept_started_track(&self, generation: u64) -> bool {
+        self.playback_generation == generation
+    }
+
+    pub fn should_accept_lyrics(
+        &self,
+        generation: u64,
+        provider: ProviderId,
+        track_id: &str,
+    ) -> bool {
+        self.playback_generation == generation
+            && self
+                .now_playing
+                .as_ref()
+                .is_some_and(|t| t.provider == provider && t.id == track_id)
+    }
+
+    pub fn apply_lyrics_if_current(
+        &mut self,
+        generation: u64,
+        provider: ProviderId,
+        track_id: &str,
+        lines: Vec<LyricLine>,
+    ) -> bool {
+        if !self.should_accept_lyrics(generation, provider, track_id) {
+            return false;
+        }
+        self.lyrics = lines;
+        true
+    }
+
     pub fn commit_started_track(
         &mut self,
         track: Track,
@@ -4689,5 +4727,38 @@ mod tests {
         app.queue_filter_query = "qilixiang".into();
         assert_eq!(app.visible_queue_indices(), vec![2]);
         assert_eq!(app.selected_queue_real_index(), Some(2));
+    }
+
+    #[test]
+    fn v194_stale_lyrics_events_are_strictly_discarded() {
+        let mut app = AppState::default();
+        let g1 = app.next_playback_generation();
+        let mut t1 = sample_track("song_a");
+        t1.provider = ProviderId::Local;
+        t1.title = "一丝不挂".into();
+        app.commit_started_track(t1.clone(), None, Some(Vec::new()), "playing A".into());
+
+        // Rapid switch to song B before song A's async lyrics return.
+        let g2 = app.next_playback_generation();
+        let mut t2 = sample_track("song_b");
+        t2.provider = ProviderId::Local;
+        t2.title = "斯德哥尔摩情人".into();
+        app.commit_started_track(t2.clone(), None, Some(Vec::new()), "playing B".into());
+
+        let wrong_lines = vec![LyricLine { timestamp_ms: 0, text: "一丝不挂".into() }];
+        let right_lines = vec![LyricLine { timestamp_ms: 0, text: "斯德哥尔摩情人".into() }];
+
+        // Stale generation & wrong track must be rejected.
+        assert!(!app.apply_lyrics_if_current(g1, ProviderId::Local, "song_a", wrong_lines.clone()));
+        assert!(!app.apply_lyrics_if_current(g2, ProviderId::Local, "song_a", wrong_lines.clone()));
+        assert!(!app.apply_lyrics_if_current(g2, ProviderId::Netease, "song_b", wrong_lines));
+        assert!(app.lyrics.is_empty());
+
+        // Exact (generation, provider, track_id) must be accepted.
+        assert!(app.apply_lyrics_if_current(g2, ProviderId::Local, "song_b", right_lines));
+        assert_eq!(app.lyrics.len(), 1);
+        assert_eq!(app.lyrics[0].text, "斯德哥尔摩情人");
+        assert!(!app.should_accept_started_track(g1));
+        assert!(app.should_accept_started_track(g2));
     }
 }

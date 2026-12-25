@@ -95,12 +95,31 @@ impl CacheManager {
         self.root.join("lyrics")
     }
 
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
     fn sanitize_key(provider: ProviderId, track_id: &str) -> String {
-        let clean: String = track_id
+        let is_plain_ascii = track_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if is_plain_ascii {
+            return format!("{}_{}", provider.key(), track_id);
+        }
+        // Append deterministic 64-bit FNV-1a digest so non-ASCII/CJK local paths of identical
+        // length (e.g. `斯德哥尔摩情人.flac` vs `让我留在你身边.flac`) never collide.
+        let hash = Self::fnv1a_64(track_id.as_bytes());
+        let prefix: String = track_id
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .take(64)
             .collect();
-        format!("{}_{}", provider.key(), clean)
+        format!("{}_{}_{:016x}", provider.key(), prefix, hash)
     }
 
     pub fn audio_path(&self, provider: ProviderId, track_id: &str) -> PathBuf {
@@ -317,5 +336,16 @@ mod tests {
         assert!(cache.get_audio(ProviderId::KugouLite, "old").is_none());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v194_cjk_local_paths_of_same_length_never_collide() {
+        let p1 = "/music/Eason/斯德哥尔摩情人.flac";
+        let p2 = "/music/Eason/让我留在你身边.flac";
+        let k1 = CacheManager::sanitize_key(ProviderId::Local, p1);
+        let k2 = CacheManager::sanitize_key(ProviderId::Local, p2);
+        assert_ne!(k1, k2, "different CJK paths must produce distinct cache keys");
+        // Plain ASCII online track IDs stay backward compatible.
+        assert_eq!(CacheManager::sanitize_key(ProviderId::Netease, "12345"), "netease_12345");
     }
 }
