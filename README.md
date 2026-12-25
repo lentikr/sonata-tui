@@ -4,7 +4,7 @@
 
 **轻量、纯 Rust 的跨平台终端音乐播放器 — 整合网易云音乐、酷狗概念版与本地音乐。**
 
-[![Version](https://img.shields.io/badge/version-v1.9.4-58a6ff?style=flat-square)](https://github.com/lentikr/sonata-tui/releases)
+[![Version](https://img.shields.io/badge/version-v1.9.5-58a6ff?style=flat-square)](https://github.com/lentikr/sonata-tui/releases)
 [![Rust](https://img.shields.io/badge/rust-pure%20Rust-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-8957e5?style=flat-square)](#安装与构建)
@@ -33,7 +33,7 @@
 - **纯 Rust，零 C/FFmpeg/OpenSSL 依赖**：TLS 使用 `rustls`，音频解码使用 `symphonia`，标签/内嵌歌词与封面使用 `lofty`，在 Linux 与 Windows 下均可静态构建为单个轻量二进制。
 - **三音源统一体验**：
   - 网易云音乐（扫码登录、排行榜、每日推荐、私人漫游、推荐歌单、用户歌单、跨源回退）
-  - 酷狗概念版（扫码登录、排行榜、推荐歌单、收藏歌单、歌词 KRC 自动转 LRC）
+  - 酷狗概念版（扫码登录、每日自动领取概念版 VIP、排行榜、推荐歌单、收藏歌单、歌词 KRC 自动转 LRC）
   - 本地音乐（手动配置目录、全部歌曲 / 专辑 / 歌手 / 文件夹浏览、纯 Rust 流式解码）
 - **跨音源「歌单」混排**：支持将网易云、酷狗概念版与本地曲目自由加入同一自定义歌单与播放队列，按 `(provider, id)` 自动去重；单音源与混合歌单使用不同彩色图标区分。
 - **统一彩色 Nerd Font 徽章**：
@@ -123,7 +123,7 @@ cargo build -p sonata-tui --release --target x86_64-pc-windows-gnu
 | `Ctrl+f` | 打开搜索弹窗 |
 | `l` | 打开播放队列弹窗 |
 | `f` | 切换全屏播放视图 |
-| `;` | 打开设置弹窗（主题、图标、缓存、换源、本地目录） |
+| `;` | 打开设置弹窗（主题、图标、酷狗VIP领取、缓存、换源、本地目录） |
 | `?` | 打开帮助弹窗 |
 | `Q` / `Ctrl+c` | 退出（自动清理并保存播放进度与队列） |
 

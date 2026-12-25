@@ -142,7 +142,7 @@ pub struct LayoutAreas {
     pub quality_modal: Rect,
     pub quality_modal_rows: [Rect; 4],
     pub cache_modal: Rect,
-    pub cache_modal_actions: [Rect; 6],
+    pub cache_modal_actions: [Rect; 7],
     pub help_modal: Rect,
     pub qr_modal: Rect,
     pub queue_modal: Rect,
@@ -191,7 +191,7 @@ impl Default for LayoutAreas {
             quality_modal: Rect::default(),
             quality_modal_rows: [Rect::default(); 4],
             cache_modal: Rect::default(),
-            cache_modal_actions: [Rect::default(); 6],
+            cache_modal_actions: [Rect::default(); 7],
             help_modal: Rect::default(),
             qr_modal: Rect::default(),
             queue_modal: Rect::default(),
@@ -572,6 +572,8 @@ pub struct AppState {
     pub playback_mode: PlaybackMode,
     pub mpris_cover_art: bool,
     pub cross_source_fallback: bool,
+    pub kugou_auto_claim_daily_vip: bool,
+    pub kugou_vip_status: Option<String>,
     pub spectrum_height: u16,
     pub sidebar_width: u16,
     pub lyrics_width: u16,
@@ -708,6 +710,8 @@ impl Default for AppState {
             playback_mode: PlaybackMode::LoopAll,
             mpris_cover_art: true,
             cross_source_fallback: true,
+            kugou_auto_claim_daily_vip: true,
+            kugou_vip_status: None,
             spectrum_height: DEFAULT_SPECTRUM_HEIGHT,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             lyrics_width: DEFAULT_LYRICS_WIDTH,
@@ -895,6 +899,15 @@ impl AppState {
             "自动换源已开启（播放失败时尝试其他音源）".into()
         } else {
             "自动换源已关闭（仅使用当前音源）".into()
+        };
+    }
+
+    pub fn toggle_kugou_auto_claim_daily_vip(&mut self) {
+        self.kugou_auto_claim_daily_vip = !self.kugou_auto_claim_daily_vip;
+        self.status_message = if self.kugou_auto_claim_daily_vip {
+            "酷狗每日 VIP 自动领取已开启".into()
+        } else {
+            "酷狗每日 VIP 自动领取已关闭".into()
         };
     }
 
@@ -2629,6 +2642,7 @@ impl AppState {
         self.quality = sessions.preferred_quality;
         self.mpris_cover_art = sessions.mpris_cover_art;
         self.cross_source_fallback = sessions.cross_source_fallback;
+        self.kugou_auto_claim_daily_vip = sessions.kugou_auto_claim_daily_vip;
         self.spectrum_height = sessions.spectrum_height.clamp(4, 20);
         self.sidebar_width = sessions.sidebar_width.clamp(18, 48);
         self.lyrics_width = sessions.lyrics_width.clamp(20, 60);
@@ -2667,6 +2681,7 @@ impl AppState {
         sessions.preferred_quality = self.quality;
         sessions.mpris_cover_art = self.mpris_cover_art;
         sessions.cross_source_fallback = self.cross_source_fallback;
+        sessions.kugou_auto_claim_daily_vip = self.kugou_auto_claim_daily_vip;
         sessions.spectrum_height = self.spectrum_height.clamp(4, 20);
         sessions.sidebar_width = self.sidebar_width.clamp(18, 48);
         sessions.lyrics_width = self.lyrics_width.clamp(20, 60);
@@ -4466,6 +4481,7 @@ mod tests {
         app.show_lyrics = false;
         app.sidebar_mode = SidebarMode::Local;
         app.cross_source_fallback = false;
+        app.kugou_auto_claim_daily_vip = false;
         app.mpris_cover_art = false;
         app.theme_mode = sonata_core::ThemeMode::Ansi;
         app.icon_style = sonata_core::IconStyle::Unicode;
@@ -4494,6 +4510,7 @@ mod tests {
         assert!(!restored.show_lyrics);
         assert_eq!(restored.sidebar_mode, SidebarMode::Local);
         assert!(!restored.cross_source_fallback);
+        assert!(!restored.kugou_auto_claim_daily_vip);
         assert!(!restored.mpris_cover_art);
         assert_eq!(restored.theme_mode, sonata_core::ThemeMode::Ansi);
         assert_eq!(restored.icon_style, sonata_core::IconStyle::Unicode);

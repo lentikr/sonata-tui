@@ -2691,10 +2691,10 @@ fn draw_cache_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
         frame,
         area,
         "设置与缓存",
-        "t 主题 · i 图标 · g 封面 · f 换源 · a 加目录 · d 删目录 · r 扫描 · x 清空 · Esc",
+        "t 主题 · i 图标 · g 封面 · f 换源 · v 酷狗VIP · a 加目录 · d 删目录 · r 扫描 · x 清空 · Esc",
         theme,
     );
-    areas.cache_modal_actions = [Rect::default(); 6];
+    areas.cache_modal_actions = [Rect::default(); 7];
     let buf = frame.buffer_mut();
 
     let mut row = inner.y.saturating_add(1);
@@ -2774,6 +2774,22 @@ fn draw_cache_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
         if app.cross_source_fallback { "开启 (失败时尝试其他音源)" } else { "关闭" },
         app.hovered_target == Some(HoverTarget::CacheAction(3)),
         app.cross_source_fallback,
+    );
+    row = row.saturating_add(2);
+
+    // Action 6: Kugou Concept Edition daily VIP auto-claim
+    let vip_base = if app.kugou_auto_claim_daily_vip { "开启" } else { "关闭" };
+    let vip_val = match app.kugou_vip_status.as_deref() {
+        Some(s) if !s.is_empty() => format!("{} ({})", vip_base, s),
+        _ => vip_base.to_string(),
+    };
+    areas.cache_modal_actions[6] = draw_action_row(
+        buf,
+        row,
+        "酷狗VIP领 [v]",
+        &vip_val,
+        app.hovered_target == Some(HoverTarget::CacheAction(6)),
+        app.kugou_auto_claim_daily_vip,
     );
     row = row.saturating_add(2);
 

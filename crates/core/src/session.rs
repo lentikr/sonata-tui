@@ -127,6 +127,10 @@ pub struct SessionStore {
     pub mpris_cover_art: bool,
     #[serde(default = "default_true")]
     pub cross_source_fallback: bool,
+    #[serde(default = "default_true")]
+    pub kugou_auto_claim_daily_vip: bool,
+    #[serde(default)]
+    pub kugou_vip_last_claimed_date: String,
     #[serde(default = "default_spectrum_height")]
     pub spectrum_height: u16,
     #[serde(default = "default_sidebar_width")]
@@ -173,6 +177,8 @@ impl Default for SessionStore {
             cache_cap_bytes: default_cache_cap_bytes(),
             mpris_cover_art: true,
             cross_source_fallback: true,
+            kugou_auto_claim_daily_vip: true,
+            kugou_vip_last_claimed_date: String::new(),
             spectrum_height: default_spectrum_height(),
             sidebar_width: default_sidebar_width(),
             lyrics_width: default_lyrics_width(),
@@ -242,6 +248,14 @@ impl SessionStore {
             return Err(e.into());
         }
         Ok(())
+    }
+
+    pub fn should_auto_claim_kugou_vip(&self, beijing_today: &str) -> bool {
+        self.kugou_auto_claim_daily_vip
+            && self
+                .get(ProviderId::KugouLite)
+                .is_some_and(ProviderSession::is_logged_in)
+            && self.kugou_vip_last_claimed_date != beijing_today
     }
 
     pub fn get(&self, provider: ProviderId) -> Option<&ProviderSession> {
@@ -449,5 +463,34 @@ mod tests {
         assert_eq!(json, "\"noctalia\"");
         let parsed: ThemeMode = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, ThemeMode::Noctalia);
+    }
+
+    #[test]
+    fn kugou_vip_auto_claim_defaults_and_idempotency() {
+        let legacy = r#"{ "preferred_quality": "high" }"#;
+        let mut store: SessionStore = serde_json::from_str(legacy).expect("deserialize legacy");
+        assert!(store.kugou_auto_claim_daily_vip);
+        assert!(store.kugou_vip_last_claimed_date.is_empty());
+        // Not logged in -> never auto-claim
+        assert!(!store.should_auto_claim_kugou_vip("2026-12-25"));
+        store.set(
+            ProviderId::KugouLite,
+            ProviderSession {
+                cookie: "token=abc".into(),
+                user_id: Some("12345".into()),
+                user_name: None,
+                token: Some("abc".into()),
+                extra: HashMap::new(),
+            },
+        );
+        assert!(store.should_auto_claim_kugou_vip("2026-12-25"));
+        // Same Beijing day -> idempotent skip
+        store.kugou_vip_last_claimed_date = "2026-12-25".into();
+        assert!(!store.should_auto_claim_kugou_vip("2026-12-25"));
+        // Next Beijing day -> eligible again
+        assert!(store.should_auto_claim_kugou_vip("2026-12-26"));
+        // Disabled toggle -> never auto-claim
+        store.kugou_auto_claim_daily_vip = false;
+        assert!(!store.should_auto_claim_kugou_vip("2026-12-26"));
     }
 }

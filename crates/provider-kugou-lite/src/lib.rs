@@ -24,6 +24,106 @@ const LOGIN_BASE: &str = "https://login-user.kugou.com";
 const LYRICS_BASE: &str = "https://lyrics.kugou.com";
 const KUGOU_UA: &str = "Android15-1070-11440-130-0-DiscoveryDRADProtocol-wifi";
 
+const DAILY_VIP_SOURCE_ID: &str = "90139";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DailyVipOutcome {
+    Claimed { day: String, upgraded: bool },
+    AlreadyClaimed { day: String },
+    RiskControl { message: String },
+    Failed { message: String },
+}
+
+/// Converts a Unix timestamp (seconds) into a Beijing (UTC+8 / Asia/Shanghai) `YYYY-MM-DD` date string
+/// using Howard Hinnant's pure-integer `civil_from_days` algorithm (zero external dependencies).
+pub fn beijing_date_from_unix_secs(unix_secs: i64) -> String {
+    let beijing_secs = unix_secs.saturating_add(8 * 3600);
+    let days = beijing_secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}", year, m, d)
+}
+
+/// Returns today's date in Beijing time (UTC+8) as `YYYY-MM-DD`.
+pub fn beijing_today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    beijing_date_from_unix_secs(secs)
+}
+
+/// Checks whether a `/youth/month/vip/record` JSON payload already lists `day` (`YYYY-MM-DD`).
+pub fn record_contains_date(val: &Value, day: &str) -> bool {
+    let candidates = [
+        val.pointer("/data/list"),
+        val.pointer("/data/records"),
+        val.pointer("/data/record"),
+        val.get("data"),
+    ];
+    for opt in candidates {
+        if let Some(arr) = opt.and_then(Value::as_array) {
+            for entry in arr {
+                for key in ["receive_day", "day", "date", "reward_date", "create_time"] {
+                    if let Some(s) = entry.get(key).and_then(Value::as_str) {
+                        if s == day || s.starts_with(day) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Parses a `/youth/v1/recharge/receive_vip_listen_song` JSON response into a typed outcome.
+pub fn parse_daily_vip_claim_response(val: &Value, day: &str) -> DailyVipOutcome {
+    let error_code = val.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+    let status = val.get("status").and_then(Value::as_i64).unwrap_or(0);
+    let err_msg = val
+        .get("error_msg")
+        .or_else(|| val.get("errmsg"))
+        .or_else(|| val.get("msg"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match error_code {
+        131_001 => DailyVipOutcome::AlreadyClaimed {
+            day: day.to_string(),
+        },
+        20_028 => DailyVipOutcome::RiskControl {
+            message: err_msg
+                .unwrap_or("账号触发风控，暂无法自动领取")
+                .to_string(),
+        },
+        0 if status == 1 => DailyVipOutcome::Claimed {
+            day: day.to_string(),
+            upgraded: false,
+        },
+        _ => {
+            let detail = match (err_msg, error_code) {
+                (Some(m), c) if c != 0 => format!("{} (code {})", m, c),
+                (Some(m), _) => m.to_string(),
+                (None, c) if c != 0 => format!("error_code {}", c),
+                _ => "响应状态异常".to_string(),
+            };
+            DailyVipOutcome::Failed { message: detail }
+        }
+    }
+}
+
+
+
 /// Strips HTML tags and collapses whitespace so HTTP errors render as clean 1-line messages.
 pub fn strip_html_error(body: &str) -> String {
     let mut out = String::with_capacity(body.len().min(200));
@@ -213,6 +313,84 @@ impl KugouLiteProvider {
         }
         serde_json::from_str(&text)
             .map_err(|e| SonataError::Parse(format!("{} (body: {})", e, strip_html_error(&text))))
+    }
+
+    /// Checks `/youth/month/vip/record`, claims today's (Beijing UTC+8) listen-song VIP if needed,
+    /// and optionally attempts the Concept Edition VIP upgrade reward on success.
+    pub async fn check_and_claim_daily_vip(&self) -> DailyVipOutcome {
+        let sess = match self.require_auth() {
+            Ok(s) => s,
+            Err(e) => {
+                return DailyVipOutcome::Failed {
+                    message: e.to_string(),
+                };
+            }
+        };
+        let day = beijing_today();
+
+        // Step 1: Check existing claim record for today (non-fatal if endpoint fails).
+        if let Ok(record_val) = self
+            .signed_get(GATEWAY_BASE, "/youth/month/vip/record", BTreeMap::new(), None)
+            .await
+        {
+            if record_contains_date(&record_val, &day) {
+                return DailyVipOutcome::AlreadyClaimed { day };
+            }
+        }
+
+        // Step 2: Claim daily listen-song VIP using Beijing time (UTC+8).
+        let mut params = BTreeMap::new();
+        params.insert("source_id".to_string(), DAILY_VIP_SOURCE_ID.to_string());
+        params.insert("receive_day".to_string(), day.clone());
+        let resp = match self
+            .signed_post(
+                GATEWAY_BASE,
+                "/youth/v1/recharge/receive_vip_listen_song",
+                params,
+                &json!({}),
+                None,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return DailyVipOutcome::Failed {
+                    message: e.to_string(),
+                };
+            }
+        };
+
+        let mut outcome = parse_daily_vip_claim_response(&resp, &day);
+
+        // Step 3: Optional upgrade to Concept Edition VIP after a fresh claim.
+        if let DailyVipOutcome::Claimed { ref mut upgraded, .. } = outcome {
+            let kugouid = sess
+                .user_id
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or("0");
+            let mut up_params = BTreeMap::new();
+            up_params.insert("kugouid".to_string(), kugouid.to_string());
+            up_params.insert("ad_type".to_string(), "1".to_string());
+            if let Ok(up_val) = self
+                .signed_post(
+                    GATEWAY_BASE,
+                    "/youth/v1/listen_song/upgrade_vip_reward",
+                    up_params,
+                    &json!({}),
+                    None,
+                )
+                .await
+            {
+                let up_status = up_val.get("status").and_then(Value::as_i64).unwrap_or(0);
+                let up_err = up_val.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+                if up_status == 1 && up_err == 0 {
+                    *upgraded = true;
+                }
+            }
+        }
+
+        outcome
     }
 
     fn require_auth(&self) -> Result<ProviderSession> {
@@ -1836,5 +2014,65 @@ mod tests {
         let lrc = decode_krc(&b64).expect("krc decode");
         assert!(lrc.contains("[00:01.200]你好"));
         assert!(lrc.contains("[00:05.000]世界"));
+    }
+
+    #[test]
+    fn beijing_date_rolls_over_at_utc_1600() {
+        // 2026-12-24 15:59:59 UTC == 2026-12-24 23:59:59 CST (UTC+8)
+        assert_eq!(beijing_date_from_unix_secs(1_798_127_999), "2026-12-24");
+        // 2026-12-24 16:00:00 UTC == 2026-12-25 00:00:00 CST (UTC+8)
+        assert_eq!(beijing_date_from_unix_secs(1_798_128_000), "2026-12-25");
+        // Year boundary: 2026-12-31 16:00:00 UTC == 2027-01-01 00:00:00 CST
+        assert_eq!(beijing_date_from_unix_secs(1_798_732_800), "2027-01-01");
+    }
+
+    #[test]
+    fn parses_daily_vip_claim_outcomes() {
+        let ok = json!({ "status": 1, "error_code": 0 });
+        assert_eq!(
+            parse_daily_vip_claim_response(&ok, "2026-12-25"),
+            DailyVipOutcome::Claimed {
+                day: "2026-12-25".into(),
+                upgraded: false
+            }
+        );
+
+        let dup = json!({ "status": 0, "error_code": 131001, "error_msg": "already claimed" });
+        assert_eq!(
+            parse_daily_vip_claim_response(&dup, "2026-12-25"),
+            DailyVipOutcome::AlreadyClaimed {
+                day: "2026-12-25".into()
+            }
+        );
+
+        let risk = json!({ "status": 0, "error_code": 20028, "error_msg": "风控拦截" });
+        assert_eq!(
+            parse_daily_vip_claim_response(&risk, "2026-12-25"),
+            DailyVipOutcome::RiskControl {
+                message: "风控拦截".into()
+            }
+        );
+
+        let bad = json!({});
+        assert!(matches!(
+            parse_daily_vip_claim_response(&bad, "2026-12-25"),
+            DailyVipOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn detects_claimed_day_in_record_response() {
+        let rec = json!({
+            "status": 1,
+            "data": {
+                "list": [
+                    { "receive_day": "2026-12-24" },
+                    { "create_time": "2026-12-25 09:12:00" }
+                ]
+            }
+        });
+        assert!(record_contains_date(&rec, "2026-12-24"));
+        assert!(record_contains_date(&rec, "2026-12-25"));
+        assert!(!record_contains_date(&rec, "2026-12-26"));
     }
 }

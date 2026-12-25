@@ -149,7 +149,18 @@ enum BgEvent {
     QrPolled(QrPollResult),
     NeteaseSessionRefreshed(ProviderSession),
     CollectionsFetched { target_playlist_id: String, target_playlist_name: String, tracks: Vec<Track> },
+    KugouDailyVipResult(sonata_provider_kugou_lite::DailyVipOutcome),
     Error(String),
+}
+
+fn spawn_kugou_daily_vip_check(
+    kugou: Arc<KugouLiteProvider>,
+    tx: mpsc::UnboundedSender<BgEvent>,
+) {
+    tokio::spawn(async move {
+        let outcome = kugou.check_and_claim_daily_vip().await;
+        let _ = tx.send(BgEvent::KugouDailyVipResult(outcome));
+    });
 }
 
 fn handle_cli_args() -> bool {
@@ -307,6 +318,13 @@ async fn run_app(
     }
 
     spawn_load_charts(app.provider_filter, kugou.clone(), netease.clone(), tx.clone());
+    if sessions.should_auto_claim_kugou_vip(&sonata_provider_kugou_lite::beijing_today()) {
+        spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+    } else if !sessions.kugou_vip_last_claimed_date.is_empty()
+        && sessions.kugou_vip_last_claimed_date == sonata_provider_kugou_lite::beijing_today()
+    {
+        app.kugou_vip_status = Some("今日已领".into());
+    }
 
     loop {
         app.expire_status_if_due();
@@ -535,9 +553,20 @@ async fn run_app(
                                         token,
                                         extra: Default::default(),
                                     };
+                                    let is_kugou = modal.provider == ProviderId::KugouLite;
+                                    if is_kugou {
+                                        kugou.set_session(Some(ps.clone()));
+                                    }
                                     sessions.set(modal.provider, ps);
                                     let _ = sessions.save_default();
                                     app.status_message = format!("{} 登录成功，会话已保存", modal.provider.display_name());
+                                    if is_kugou
+                                        && sessions.should_auto_claim_kugou_vip(
+                                            &sonata_provider_kugou_lite::beijing_today(),
+                                        )
+                                    {
+                                        spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+                                    }
                                 }
                                 _ => {}
                             }
@@ -557,6 +586,32 @@ async fn run_app(
                         let _ = app.local_library.save(&local_lib_path);
                         app.set_status(format!("已去重添加 {} 首曲目到「{}」", added, target_playlist_name));
                     }
+                    BgEvent::KugouDailyVipResult(outcome) => match outcome {
+                        sonata_provider_kugou_lite::DailyVipOutcome::Claimed { day, upgraded } => {
+                            sessions.kugou_vip_last_claimed_date = day;
+                            let _ = sessions.save_default();
+                            if upgraded {
+                                app.kugou_vip_status = Some("今日已领·已升级".into());
+                                app.set_status("酷狗每日 VIP 已领取并升级为概念版 VIP");
+                            } else {
+                                app.kugou_vip_status = Some("今日已领".into());
+                                app.set_status("酷狗每日听歌 VIP 已自动领取");
+                            }
+                        }
+                        sonata_provider_kugou_lite::DailyVipOutcome::AlreadyClaimed { day } => {
+                            sessions.kugou_vip_last_claimed_date = day;
+                            let _ = sessions.save_default();
+                            app.kugou_vip_status = Some("今日已领".into());
+                        }
+                        sonata_provider_kugou_lite::DailyVipOutcome::RiskControl { message } => {
+                            app.kugou_vip_status = Some("风控跳过".into());
+                            app.set_status(format!("酷狗每日 VIP 风控提示: {}", message));
+                        }
+                        sonata_provider_kugou_lite::DailyVipOutcome::Failed { message } => {
+                            app.kugou_vip_status = Some("领取失败".into());
+                            app.set_status(format!("酷狗每日 VIP 领取失败: {}", message));
+                        }
+                    },
                     BgEvent::Error(err) => app.status_message = format!("错误: {}", err),
                 }
             }
@@ -588,7 +643,16 @@ async fn run_app(
                         app.close_qr_modal();
                     }
                 } else if app.show_cache_modal {
+                    let was_kugou_vip = app.kugou_auto_claim_daily_vip;
                     handle_cache_modal_key(&mut app, key.code, key.modifiers, &mut sessions, &mut cache, &mut theme_watch);
+                    if !was_kugou_vip
+                        && app.kugou_auto_claim_daily_vip
+                        && sessions.should_auto_claim_kugou_vip(
+                            &sonata_provider_kugou_lite::beijing_today(),
+                        )
+                    {
+                        spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
+                    }
                 } else if app.playlist_modal.is_some() {
                     handle_playlist_modal_key(&mut app, key.code, key.modifiers, &local_lib_path, &kugou, &netease, &tx);
                 } else if app.show_queue_modal {
@@ -1121,6 +1185,11 @@ fn handle_cache_modal_key(
         KeyCode::Char('f') => {
             app.toggle_cross_source_fallback();
             sessions.cross_source_fallback = app.cross_source_fallback;
+            let _ = sessions.save_default();
+        }
+        KeyCode::Char('v') => {
+            app.toggle_kugou_auto_claim_daily_vip();
+            sessions.kugou_auto_claim_daily_vip = app.kugou_auto_claim_daily_vip;
             let _ = sessions.save_default();
         }
         KeyCode::Left => {
@@ -2848,6 +2917,20 @@ fn handle_mouse_event(
                                 let _ = sessions.save_default();
                                 app.cache_stats = Some(cache.stats());
                                 app.set_status(format!("缓存上限已设为 {}", sonata_core::format_cap_label(next_cap)));
+                            }
+                        }
+                        6 => {
+                            let was_enabled = app.kugou_auto_claim_daily_vip;
+                            app.toggle_kugou_auto_claim_daily_vip();
+                            sessions.kugou_auto_claim_daily_vip = app.kugou_auto_claim_daily_vip;
+                            let _ = sessions.save_default();
+                            if !was_enabled
+                                && app.kugou_auto_claim_daily_vip
+                                && sessions.should_auto_claim_kugou_vip(
+                                    &sonata_provider_kugou_lite::beijing_today(),
+                                )
+                            {
+                                spawn_kugou_daily_vip_check(kugou.clone(), tx.clone());
                             }
                         }
                         _ => {}
