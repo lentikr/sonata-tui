@@ -28,6 +28,7 @@ use sonata_provider_netease::NeteaseProvider;
 use std::sync::OnceLock;
 
 use crate::app::{
+    PlayDirection,
     AppState, FocusedPane, PlaylistInputMode, PlaylistModalState, ProviderFilter, SearchFocus,
     CollectionRef, SidebarEntry, SidebarMode,
 };
@@ -150,6 +151,13 @@ enum BgEvent {
     NeteaseSessionRefreshed(ProviderSession),
     CollectionsFetched { target_playlist_id: String, target_playlist_name: String, tracks: Vec<Track> },
     KugouDailyVipResult(sonata_provider_kugou_lite::DailyVipOutcome),
+    TrackUnavailableSkip {
+        generation: u64,
+        title: String,
+        reason_label: &'static str,
+        direction: PlayDirection,
+        skip_count: usize,
+    },
     Error(String),
 }
 
@@ -511,7 +519,7 @@ async fn run_app(
                 // Auto-advance queue cleanly on EOF.
                 if player.take_finished() {
                     if let Some(next_track) = app.next_queue_track() {
-                        play_track(&mut app, next_track, None, &kugou, &netease, &player, &cache, &tx);
+                        play_track_with_direction(&mut app, next_track, None, None, PlayDirection::Next, 0, &kugou, &netease, &player, &cache, &tx);
                     }
                 }
             }
@@ -556,12 +564,12 @@ async fn run_app(
                     }
                     MprisCommand::Next => {
                         if let Some(next_track) = app.next_queue_track() {
-                            play_track(&mut app, next_track, None, &kugou, &netease, &player, &cache, &tx);
+                            play_track_with_direction(&mut app, next_track, None, None, PlayDirection::Next, 0, &kugou, &netease, &player, &cache, &tx);
                         }
                     }
                     MprisCommand::Previous => {
                         if let Some(prev_track) = app.prev_queue_track() {
-                            play_track(&mut app, prev_track, None, &kugou, &netease, &player, &cache, &tx);
+                            play_track_with_direction(&mut app, prev_track, None, None, PlayDirection::Prev, 0, &kugou, &netease, &player, &cache, &tx);
                         }
                     }
                     MprisCommand::Seek(offset_us) => {
@@ -713,6 +721,33 @@ async fn run_app(
                             app.kugou_vip_status = Some("领取失败".into());
                             app.set_status(format!("酷狗每日 VIP 领取失败: {}", message));
                         }
+                        }
+                    }
+                    BgEvent::TrackUnavailableSkip { generation, title, reason_label, direction, skip_count } => {
+                        if app.should_accept_started_track(generation) {
+                            if let Some((target, next_skip_count)) = app.next_skip_target(direction, skip_count) {
+                                play_track_with_direction(
+                                    &mut app,
+                                    target,
+                                    None,
+                                    None,
+                                    direction,
+                                    next_skip_count,
+                                    &kugou,
+                                    &netease,
+                                    &player,
+                                    &cache,
+                                    &tx,
+                                );
+                                app.status_message = format!("已跳过{}曲目：{}", reason_label, title);
+                            } else {
+                                app.status_message = format!(
+                                    "已连续跳过 {} 首{}曲目，已停止：{}",
+                                    skip_count.max(1),
+                                    reason_label,
+                                    title
+                                );
+                            }
                         }
                     }
                     BgEvent::Error(err) => app.status_message = format!("错误: {}", err),
@@ -2023,12 +2058,12 @@ fn handle_main_key(
         }
         KeyCode::Char('<') | KeyCode::Char(',') => {
             if let Some(prev) = app.prev_queue_track() {
-                play_track(app, prev, None, kugou, netease, player, cache, tx);
+                play_track_with_direction(app, prev, None, None, PlayDirection::Prev, 0, kugou, netease, player, cache, tx);
             }
         }
         KeyCode::Char('>') | KeyCode::Char('.') => {
             if let Some(next) = app.next_queue_track() {
-                play_track(app, next, None, kugou, netease, player, cache, tx);
+                play_track_with_direction(app, next, None, None, PlayDirection::Next, 0, kugou, netease, player, cache, tx);
             }
         }
         KeyCode::Char('m') => {
@@ -2562,15 +2597,43 @@ fn play_track_at(
     cache: &CacheManager,
     tx: &mpsc::UnboundedSender<BgEvent>,
 ) {
+    play_track_with_direction(
+        app,
+        track,
+        pending_queue,
+        resume_seek_ms,
+        PlayDirection::Manual,
+        0,
+        kugou,
+        netease,
+        player,
+        cache,
+        tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn play_track_with_direction(
+    app: &mut AppState,
+    track: Track,
+    pending_queue: Option<(Vec<Track>, usize)>,
+    resume_seek_ms: Option<u64>,
+    direction: PlayDirection,
+    skip_count: usize,
+    kugou: &Arc<KugouLiteProvider>,
+    netease: &Arc<NeteaseProvider>,
+    player: &AudioPlayer,
+    cache: &CacheManager,
+    tx: &mpsc::UnboundedSender<BgEvent>,
+) {
     let provider = active_provider_arc(kugou, netease, track.provider);
     let kugou_clone = kugou.clone();
     let netease_clone = netease.clone();
     let cross_enabled = app.cross_source_fallback;
     let quality = app.quality;
     let playback_gen = app.next_playback_generation();
-    // Immediately clear stale lyrics so the previous song's lyrics never linger while loading.
-    app.lyrics.clear();
-    app.lyric_scroll_pos = 0.0;
+    // Keep the currently playing track's lyrics intact until TrackStarted actually commits,
+    // so a failed stream resolve (e.g. copyright/VIP error 3) never wipes live lyrics. 
     app.status_message = format!("正在解析 [{}] {} ...", quality.short_label(), track.title);
 
     let player_clone = player.clone();
@@ -2597,6 +2660,7 @@ fn play_track_at(
         } else {
             let mut resolved: Option<(sonata_core::StreamInfo, Option<String>, Option<Track>)> = None;
             let mut primary_err: Option<String> = None;
+            let mut primary_skip_reason: Option<&'static str> = None;
             let mut deferred_trial: Option<sonata_core::StreamInfo> = None;
 
             // Step 1 & 2: primary ID + same-source studio-only resolution.
@@ -2614,7 +2678,14 @@ fn play_track_at(
                             resolved = Some((info, None, None));
                         }
                     }
-                    Err(e) => primary_err = Some(e.to_string()),
+                    Err(e) => {
+                        primary_skip_reason = match e {
+                            sonata_core::SonataError::Api { code: 3, .. } => Some("无版权"),
+                            sonata_core::SonataError::Api { code: 2, .. } => Some("版权/VIP受限"),
+                            _ => None,
+                        };
+                        primary_err = Some(e.to_string());
+                    }
                 },
                 ProviderId::Local => {
                     primary_err = Some("本地文件不可读".into());
@@ -2698,6 +2769,18 @@ fn play_track_at(
             }
 
             let Some((info, cross_status, alt_track)) = resolved else {
+                if let Some(reason_label) = primary_skip_reason {
+                    if direction != PlayDirection::Manual {
+                        let _ = tx_play.send(BgEvent::TrackUnavailableSkip {
+                            generation: playback_gen,
+                            title: track.title.clone(),
+                            reason_label,
+                            direction,
+                            skip_count,
+                        });
+                        return;
+                    }
+                }
                 let err_msg = primary_err.unwrap_or_else(|| format!("无法获取音频流: {}", track.title));
                 let _ = tx_play.send(BgEvent::Error(err_msg));
                 return;
@@ -3195,7 +3278,7 @@ fn handle_mouse_event(
             }
             if AppState::hit_rect(areas.prev_btn_area, col, row) {
                 if let Some(prev) = app.prev_queue_track() {
-                    play_track(app, prev, None, kugou, netease, player, cache, tx);
+                    play_track_with_direction(app, prev, None, None, PlayDirection::Prev, 0, kugou, netease, player, cache, tx);
                 }
             } else if AppState::hit_rect(areas.play_pause_btn_area, col, row) {
                 if app.restored_paused {
@@ -3208,7 +3291,7 @@ fn handle_mouse_event(
                 }
             } else if AppState::hit_rect(areas.next_btn_area, col, row) {
                 if let Some(next) = app.next_queue_track() {
-                    play_track(app, next, None, kugou, netease, player, cache, tx);
+                    play_track_with_direction(app, next, None, None, PlayDirection::Next, 0, kugou, netease, player, cache, tx);
                 }
             } else if AppState::hit_rect(areas.progress_bar, col, row) {
                 if let Some(track) = app.now_playing.as_ref() {

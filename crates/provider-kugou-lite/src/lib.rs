@@ -546,6 +546,8 @@ impl KugouLiteProvider {
         })
     }
 
+
+
     pub fn parse_stream_response(val: &Value) -> Result<StreamInfo> {
         let status = val.get("status").and_then(Value::as_i64).unwrap_or(0);
         if status != 1 {
@@ -554,14 +556,22 @@ impl KugouLiteProvider {
                 .or_else(|| val.get("errcode"))
                 .and_then(Value::as_i64)
                 .unwrap_or(status);
-            let msg = if code == 20028 {
-                "酷狗风控限制 (20028)：请先扫码登录酷狗概念版账号".to_string()
+            let raw_msg = val
+                .get("error_msg")
+                .or_else(|| val.get("error"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let msg = if code == 20018 || code == 20028 {
+                format!("酷狗风控限制 ({})：请稍后重试或重新登录酷狗概念版账号", code)
+            } else if let Some(m) = raw_msg {
+                m.to_string()
             } else {
-                val.get("error_msg")
-                    .or_else(|| val.get("error"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("resolve stream failed")
-                    .to_string()
+                match code {
+                    3 => "酷狗无版权或音源已下架 (status 3)".to_string(),
+                    2 => "酷狗版权或VIP受限 (status 2)".to_string(),
+                    _ => "resolve stream failed".to_string(),
+                }
             };
             return Err(SonataError::Api { code, message: msg });
         }
@@ -1334,6 +1344,11 @@ impl MusicProvider for KugouLiteProvider {
             .get("album_audio_id")
             .map(String::as_str)
             .unwrap_or("0");
+        let userid = self
+            .get_session()
+            .and_then(|s| s.user_id)
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "0".to_string());
 
         let mut params = BTreeMap::new();
         params.insert("hash".into(), hash.to_string());
@@ -1348,11 +1363,6 @@ impl MusicProvider for KugouLiteProvider {
         params.insert("cdnBackup".into(), "1".into());
         params.insert("behavior".into(), "play".into());
         params.insert("quality".into(), quality.kugou_param().into());
-        let userid = self
-            .get_session()
-            .and_then(|s| s.user_id)
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| "0".to_string());
         params.insert("key".into(), sign_key(hash, APPID, &self.mid, &userid));
 
         let val = self
@@ -2075,4 +2085,35 @@ mod tests {
         assert!(record_contains_date(&rec, "2026-12-25"));
         assert!(!record_contains_date(&rec, "2026-12-26"));
     }
+    #[test]
+    fn v198_parse_stream_status_policy_zero_retries() {
+        // status == 3: no copyright / removed -> distinct error code 3, clear message.
+        let s3 = json!({ "status": 3 });
+        let err3 = KugouLiteProvider::parse_stream_response(&s3).unwrap_err();
+        assert!(matches!(err3, SonataError::Api { code: 3, .. }));
+        assert!(err3.to_string().contains("酷狗无版权或音源已下架 (status 3)"));
+
+        // status == 2: copyright / VIP restriction -> distinct error code 2, clear message.
+        let s2 = json!({ "status": 2 });
+        let err2 = KugouLiteProvider::parse_stream_response(&s2).unwrap_err();
+        assert!(matches!(err2, SonataError::Api { code: 2, .. }));
+        assert!(err2.to_string().contains("酷狗版权或VIP受限 (status 2)"));
+
+        // Risk control 20018 / 20028 -> clear risk-control error, never treated as auto-skip 2/3.
+        let s_20018 = json!({ "status": 0, "errcode": 20018 });
+        let err_18 = KugouLiteProvider::parse_stream_response(&s_20018).unwrap_err();
+        assert!(matches!(err_18, SonataError::Api { code: 20018, .. }));
+        assert!(err_18.to_string().contains("20018"));
+
+        let s_20028 = json!({ "status": 0, "error_code": 20028 });
+        let err_28 = KugouLiteProvider::parse_stream_response(&s_20028).unwrap_err();
+        assert!(matches!(err_28, SonataError::Api { code: 20028, .. }));
+        assert!(err_28.to_string().contains("20028"));
+
+        // Upstream custom error_msg preserved verbatim.
+        let s_msg = json!({ "status": 3, "error_msg": "custom upstream reason" });
+        let err_m = KugouLiteProvider::parse_stream_response(&s_msg).unwrap_err();
+        assert!(err_m.to_string().contains("custom upstream reason"));
+    }
+
 }

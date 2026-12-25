@@ -288,6 +288,13 @@ impl VisualizerMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayDirection {
+    Manual,
+    Next,
+    Prev,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackMode {
     LoopAll,
     RepeatOne,
@@ -627,6 +634,8 @@ pub struct AppState {
 
     pub queue: Vec<Track>,
     pub queue_index: Option<usize>,
+    /// Bounded history of previously played queue indices (used by Shuffle `prev_queue_track`).
+    pub play_history: Vec<usize>,
 
     pub search_input: String,
     pub search_query_dirty: bool,
@@ -760,6 +769,7 @@ impl Default for AppState {
             showing_albums: false,
             queue: Vec::new(),
             queue_index: None,
+            play_history: Vec::new(),
             search_input: String::new(),
             search_query_dirty: false,
             search_focus: SearchFocus::Input,
@@ -2396,6 +2406,7 @@ impl AppState {
             return;
         }
         self.queue.remove(real_idx);
+        self.adjust_play_history_after_remove(real_idx);
         if let Some(cur) = self.queue_index {
             if cur == real_idx {
                 self.queue_index = if self.queue.is_empty() {
@@ -2424,6 +2435,7 @@ impl AppState {
         }
         let idx = self.queue_cursor.min(self.queue.len() - 1);
         self.queue.remove(idx);
+        self.adjust_play_history_after_remove(idx);
         if let Some(cur) = self.queue_index {
             if self.queue.is_empty() {
                 self.queue_index = None;
@@ -2578,6 +2590,7 @@ impl AppState {
         self.pending_resume_seek_ms = None;
         if let Some(lines) = lyrics {
             self.lyrics = lines;
+            self.lyric_scroll_pos = 0.0;
         }
         self.set_status(status);
     }
@@ -2759,25 +2772,106 @@ impl AppState {
         self.showing_albums = true;
     }
 
+    pub const MAX_PLAY_HISTORY: usize = 300;
+    pub const MAX_AUTO_SKIPS: usize = 10;
+
+    /// Returns the next/prev track to try when skipping past an unplayable `status == 3` track,
+    /// enforcing a safe loop guard (`queue.len() - 1` capped at `MAX_AUTO_SKIPS`).
+    pub fn next_skip_target(
+        &mut self,
+        direction: PlayDirection,
+        skip_count: usize,
+    ) -> Option<(Track, usize)> {
+        let max_skips = self.queue.len().saturating_sub(1).min(Self::MAX_AUTO_SKIPS);
+        if direction == PlayDirection::Manual || skip_count >= max_skips {
+            return None;
+        }
+        let next = match direction {
+            PlayDirection::Next => {
+                let hist_len_before = self.play_history.len();
+                let t = self.next_queue_track()?;
+                // Don't pollute Shuffle `play_history` with the unplayable track we just skipped past.
+                if self.playback_mode == PlaybackMode::Shuffle
+                    && self.play_history.len() > hist_len_before
+                {
+                    self.play_history.pop();
+                }
+                t
+            }
+            PlayDirection::Prev => self.prev_queue_track()?,
+            PlayDirection::Manual => return None,
+        };
+        Some((next, skip_count + 1))
+    }
+
+    fn push_play_history(&mut self, idx: usize) {
+        if idx >= self.queue.len() || self.play_history.last().copied() == Some(idx) {
+            return;
+        }
+        self.play_history.push(idx);
+        if self.play_history.len() > Self::MAX_PLAY_HISTORY {
+            let overflow = self.play_history.len() - Self::MAX_PLAY_HISTORY;
+            self.play_history.drain(..overflow);
+        }
+    }
+
+    fn adjust_play_history_after_remove(&mut self, removed_idx: usize) {
+        self.play_history.retain_mut(|i| {
+            if *i == removed_idx {
+                false
+            } else {
+                if *i > removed_idx {
+                    *i -= 1;
+                }
+                true
+            }
+        });
+    }
+
     pub fn set_queue_and_select(&mut self, tracks: Vec<Track>, idx: usize) {
         if tracks.is_empty() {
             return;
         }
+        let same_queue = self.queue.len() == tracks.len()
+            && self
+                .queue
+                .iter()
+                .zip(tracks.iter())
+                .all(|(a, b)| a.provider == b.provider && a.id == b.id);
         let clamped = idx.min(tracks.len() - 1);
+        if !same_queue {
+            self.play_history.clear();
+        } else if let Some(prev) = self.queue_index {
+            if prev != clamped {
+                self.push_play_history(prev);
+            }
+        }
         self.queue = tracks;
         self.queue_index = Some(clamped);
     }
 
     pub fn enqueue_and_select(&mut self, track: Track) {
+        let prev = self.queue_index;
         if let Some(pos) = self
             .queue
             .iter()
             .position(|t| t.provider == track.provider && t.id == track.id)
         {
+            if let Some(p) = prev {
+                if p != pos {
+                    self.push_play_history(p);
+                }
+            }
             self.queue_index = Some(pos);
         } else {
             self.queue.push(track);
-            self.queue_index = Some(self.queue.len() - 1);
+            let new_pos = self.queue.len() - 1;
+            if let Some(p) = prev {
+                if p != new_pos {
+                    self.push_play_history(p);
+                }
+            }
+            self.queue_index = Some(new_pos);
         }
     }
 
@@ -2791,6 +2885,7 @@ impl AppState {
             PlaybackMode::LoopAll => (cur + 1) % self.queue.len(),
             PlaybackMode::Shuffle => {
                 if self.queue.len() > 1 {
+                    self.push_play_history(cur);
                     (cur + 1 + (self.queue.len() / 2).max(1)) % self.queue.len()
                 } else {
                     0
@@ -2806,10 +2901,24 @@ impl AppState {
             return None;
         }
         let cur = self.queue_index.unwrap_or(0);
-        let prev_idx = if cur == 0 {
-            self.queue.len() - 1
-        } else {
-            cur - 1
+        let prev_idx = match self.playback_mode {
+            PlaybackMode::Shuffle => {
+                let mut found = None;
+                while let Some(idx) = self.play_history.pop() {
+                    if idx < self.queue.len() && idx != cur {
+                        found = Some(idx);
+                        break;
+                    }
+                }
+                found.unwrap_or(cur)
+            }
+            _ => {
+                if cur == 0 {
+                    self.queue.len() - 1
+                } else {
+                    cur - 1
+                }
+            }
         };
         self.queue_index = Some(prev_idx);
         self.queue.get(prev_idx).cloned()
@@ -4778,4 +4887,126 @@ mod tests {
         assert!(!app.should_accept_started_track(g1));
         assert!(app.should_accept_started_track(g2));
     }
+    #[test]
+    fn v198_shuffle_prev_uses_play_history_stack() {
+        let mut app = AppState::default();
+        let tracks: Vec<Track> = (0..10).map(|i| sample_track(&format!("t{}", i))).collect();
+        app.set_queue_and_select(tracks.clone(), 0);
+        app.playback_mode = PlaybackMode::Shuffle;
+
+        // Empty history stays on current track (no surprise random jump).
+        assert_eq!(app.prev_queue_track().unwrap().id, "t0");
+
+        let mut visited = vec!["t0".to_string()];
+        for _ in 0..4 {
+            let next = app.next_queue_track().unwrap();
+            visited.push(next.id);
+        }
+        // Walking backward must return exact previously played tracks in reverse order.
+        for expected in visited.iter().rev().skip(1) {
+            assert_eq!(app.prev_queue_track().unwrap().id, *expected);
+        }
+        // History is now exhausted, stays on current track t0.
+        assert_eq!(app.prev_queue_track().unwrap().id, "t0");
+
+        // Cap check at MAX_PLAY_HISTORY.
+        for i in 0..(AppState::MAX_PLAY_HISTORY + 50) {
+            app.push_play_history(i % tracks.len());
+        }
+        assert!(app.play_history.len() <= AppState::MAX_PLAY_HISTORY);
+
+        // Replacing queue clears history.
+        let other: Vec<Track> = (0..3).map(|i| sample_track(&format!("other_{}", i))).collect();
+        app.set_queue_and_select(other, 0);
+        assert!(app.play_history.is_empty());
+
+        // Removing a queue item shifts/prunes indices cleanly.
+        let q: Vec<Track> = (0..5).map(|i| sample_track(&format!("q{}", i))).collect();
+        app.set_queue_and_select(q, 2);
+        app.play_history = vec![0, 1, 3, 4];
+        app.queue_cursor = 1;
+        app.remove_queue_at_cursor();
+        assert_eq!(app.play_history, vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn v198_failed_track_switch_preserves_lyrics_and_rejects_stale_async() {
+        let mut app = AppState::default();
+        let t366 = sample_track("366");
+        let t367 = sample_track("367");
+        let l366 = vec![LyricLine {
+            timestamp_ms: 0,
+            text: "达尔文 Live 歌词".into(),
+        }];
+        let g1 = app.next_playback_generation();
+        assert!(app.should_accept_started_track(g1));
+        app.commit_started_track(t366.clone(), None, Some(l366.clone()), "playing 366".into());
+        assert_eq!(app.lyrics.len(), 1);
+        assert_eq!(app.lyrics[0].text, "达尔文 Live 歌词");
+
+        // Simulate attempting to play track 367 (bumps generation), which then fails to resolve.
+        // Lyrics are NOT eagerly cleared before TrackStarted commits!
+        let g2 = app.next_playback_generation();
+        assert_eq!(app.now_playing.as_ref().unwrap().id, "366");
+        assert_eq!(app.lyrics[0].text, "达尔文 Live 歌词");
+
+        // Stale async lyrics arriving for failed track 367 must be rejected.
+        let applied = app.apply_lyrics_if_current(
+            g2,
+            t367.provider,
+            &t367.id,
+            vec![LyricLine {
+                timestamp_ms: 0,
+                text: "wrong lyrics".into(),
+            }],
+        );
+        assert!(!applied);
+        assert_eq!(app.lyrics[0].text, "达尔文 Live 歌词");
+    }
+
+    #[test]
+    fn v198_auto_skip_advances_safely_and_preserves_lyrics() {
+        let mut app = AppState::default();
+        let tracks: Vec<Track> = (0..4).map(|i| sample_track(&format!("s{}", i))).collect();
+        app.set_queue_and_select(tracks, 0);
+        let l0 = vec![LyricLine {
+            timestamp_ms: 0,
+            text: "正在播放的歌词".into(),
+        }];
+        let _g = app.next_playback_generation();
+        app.commit_started_track(sample_track("s0"), None, Some(l0), "ok".into());
+
+        // Consecutive skips advance cleanly up to queue.len() - 1 (3 skips for 4 tracks).
+        let (t1, c1) = app.next_skip_target(PlayDirection::Next, 0).unwrap();
+        assert_eq!(t1.id, "s1");
+        assert_eq!(c1, 1);
+        assert_eq!(app.lyrics[0].text, "正在播放的歌词");
+
+        let (t2, c2) = app.next_skip_target(PlayDirection::Next, c1).unwrap();
+        assert_eq!(t2.id, "s2");
+        assert_eq!(c2, 2);
+
+        let (t3, c3) = app.next_skip_target(PlayDirection::Next, c2).unwrap();
+        assert_eq!(t3.id, "s3");
+        assert_eq!(c3, 3);
+
+        // Halts safely on all-unplayable queue instead of infinite-looping.
+        assert!(app.next_skip_target(PlayDirection::Next, c3).is_none());
+        // Manual clicks never auto-skip.
+        assert!(app.next_skip_target(PlayDirection::Manual, 0).is_none());
+        // Original playing track lyrics remain intact throughout failed skips.
+        assert_eq!(app.lyrics[0].text, "正在播放的歌词");
+
+        // Also verify Shuffle auto-skip does NOT pollute play_history with the skipped track.
+        let mut s_app = AppState::default();
+        let big_q: Vec<Track> = (0..6).map(|i| sample_track(&format!("q{}", i))).collect();
+        s_app.set_queue_and_select(big_q, 0);
+        s_app.playback_mode = PlaybackMode::Shuffle;
+        let _ = s_app.next_queue_track().unwrap(); // q0 -> q4 (history: [0])
+        assert_eq!(s_app.play_history, vec![0]);
+        let (_skipped_next, _) = s_app.next_skip_target(PlayDirection::Next, 0).unwrap();
+        // Skipped track q4 was NOT pushed onto history, so prev still goes straight back to q0.
+        assert_eq!(s_app.play_history, vec![0]);
+    }
+
 }
