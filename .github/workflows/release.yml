@@ -35,7 +35,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace --locked
+          cargo test --locked -p sonata-audio --no-default-features
 
       - name: Build release binary
         run: cargo build -p sonata-tui --release
@@ -45,8 +47,8 @@ jobs:
           TAG="${{ github.ref_name }}"
           [[ "$TAG" == v* ]] || TAG="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           mkdir -p dist
-          cp target/release/sonata-tui "dist/sonata-tui-${TAG}"
-          chmod +x "dist/sonata-tui-${TAG}"
+          cp target/release/sonata-tui "dist/sonata-tui-${TAG}-linux-x86_64"
+          chmod +x "dist/sonata-tui-${TAG}-linux-x86_64"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7
@@ -88,7 +90,7 @@ jobs:
           TAG="${{ github.ref_name }}"
           [[ "$TAG" == v* ]] || TAG="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           mkdir -p dist
-          cp target/x86_64-pc-windows-gnu/release/sonata-tui.exe "dist/sonata-tui-${TAG}.exe"
+          cp target/x86_64-pc-windows-gnu/release/sonata-tui.exe "dist/sonata-tui-${TAG}-windows-x86_64.exe"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7

@@ -55,21 +55,7 @@ impl PlaybackState {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let data = serde_json::to_string_pretty(self)?;
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("playback_state.json"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        std::fs::write(&tmp_path, data)?;
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
+        crate::storage::save_json(path, self)?;
         Ok(())
     }
 

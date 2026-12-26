@@ -8,6 +8,7 @@ pub mod provider;
 pub mod qr;
 pub mod search_match;
 pub mod session;
+mod storage;
 
 pub use cache::{format_cap_label, CacheManager, CacheStats, CACHE_CAP_PRESETS, DEFAULT_CACHE_CAP_BYTES};
 pub use error::{Result, SonataError};

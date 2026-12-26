@@ -1,7 +1,9 @@
 mod app;
 mod mpris;
+mod persistence;
 mod theme;
 mod ui;
+mod viewport;
 
 use anyhow::Result;
 use crossterm::{
@@ -133,7 +135,10 @@ enum BgEvent {
     TracksLoaded { title: String, tracks: Vec<Track> },
     AlbumsLoaded { artist_name: String, albums: Vec<Album> },
     SearchLoaded(PagedResult<SearchItem>),
-    TrackStarted {
+    TrackFailed { generation: u64, message: String },
+    TrackReady {
+        audio: sonata_audio::PreparedTrack,
+        start_ms: u64,
         generation: u64,
         track: Track,
         pending_queue: Option<(Vec<Track>, usize)>,
@@ -397,6 +402,10 @@ async fn run_app(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut qr_poll_tick = tokio::time::interval(Duration::from_secs(2));
     let mut state_save_tick = tokio::time::interval(Duration::from_secs(15));
+    state_save_tick.reset();
+    state_save_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let state_writer = persistence::StateWriter::new();
+    let mut diagnostics = persistence::Diagnostics::from_env();
 
     // Restore last queue, active track, progress (paused by default), and playlist context.
     let saved_pb = PlaybackState::load_default();
@@ -425,35 +434,42 @@ async fn run_app(
     loop {
         app.expire_status_if_due();
         app.tick_marquee();
-        let snap = player.snapshot();
+        let snap = player.snapshot_with_visualizer(app.visualizer_mode != app::VisualizerMode::Off);
         app.tick_lyric_scroll(snap.position_ms);
         if let Ok(sz) = terminal.size() {
             ui::sync_viewport_rows(&mut app, sz.width, sz.height);
         }
-        let mpris_state = if let Some(t) = &app.now_playing {
-            MprisState {
-                has_track: true,
-                track_id: format!("{}_{}", t.provider.key(), t.id),
-                title: t.title.clone(),
-                artists: t.artists.clone(),
-                album: t.album.clone(),
-                art_url: if app.mpris_cover_art { t.cover_url.clone() } else { None },
-                duration_ms: snap.duration_ms.max(t.duration_ms),
-                position_ms: snap.position_ms,
-                is_playing: snap.is_playing,
-                is_paused: player.is_paused(),
-                volume: player.volume() as f64,
-            }
-        } else {
-            MprisState {
-                volume: player.volume() as f64,
-                ..Default::default()
-            }
-        };
-        mpris.update(mpris_state);
+        let paused = player.is_paused();
+        let volume = player.volume();
+        if mpris.should_update(
+            snap.is_playing, paused, volume, snap.position_ms,
+            app.now_playing.as_ref(), app.mpris_cover_art,
+        ) {
+            let mpris_state = if let Some(t) = &app.now_playing {
+                MprisState {
+                    has_track: true,
+                    track_id: format!("{}_{}", t.provider.key(), t.id),
+                    title: t.title.clone(),
+                    artists: t.artists.clone(),
+                    album: t.album.clone(),
+                    art_url: if app.mpris_cover_art { t.cover_url.clone() } else { None },
+                    duration_ms: snap.duration_ms.max(t.duration_ms),
+                    position_ms: snap.position_ms,
+                    is_playing: snap.is_playing,
+                    is_paused: paused,
+                    volume: volume as f64,
+                }
+            } else {
+                MprisState {
+                    volume: volume as f64,
+                    ..Default::default()
+                }
+            };
+            mpris.update(mpris_state);
+        }
         let mut frame_areas = app.areas;
         terminal.draw(|f| {
-            frame_areas = ui::draw(f, &app, &snap, player.volume());
+            frame_areas = ui::draw(f, &app, &snap, volume);
         })?;
         if !frame_areas.sidebar_auto_hidden && app.sidebar_drawer_open {
             app.close_sidebar_drawer();
@@ -471,7 +487,7 @@ async fn run_app(
         app.picker_scroll_offset = frame_areas.picker_offset;
 
         let target_tick_ms = if snap.is_playing
-            && !player.is_paused()
+            && !paused
             && app.visualizer_mode != app::VisualizerMode::Off
         {
             16
@@ -516,17 +532,20 @@ async fn run_app(
                         last_watched_theme_mode = app.theme_mode;
                     }
                 }
-                // Auto-advance queue cleanly on EOF.
-                if player.take_finished() {
+                diagnostics.poll(&player);
+                if let Some(error) = player.take_error() {
+                    app.set_status(format!("播放异常：{error}"));
+                }
+                // A late EOF from the previous track must not cancel a user selection.
+                if !app.playback_pending && player.take_finished() {
                     if let Some(next_track) = app.next_queue_track() {
-                        play_track_with_direction(&mut app, next_track, None, None, PlayDirection::Next, 0, &kugou, &netease, &player, &cache, &tx);
+                        play_track_with_direction(&mut app, next_track, None, None, PlayDirection::Next, 0, &kugou, &netease, &cache, &tx);
                     }
                 }
             }
             _ = state_save_tick.tick() => {
                 if app.now_playing.is_some() || !app.queue.is_empty() {
-                    let pos = player.snapshot().position_ms;
-                    let _ = app.snapshot_playback_state(pos).save_default();
+                    state_writer.submit(app.snapshot_playback_state(player.position_ms()));
                 }
             }
             _ = qr_poll_tick.tick() => {
@@ -560,16 +579,17 @@ async fn run_app(
                     }
                     MprisCommand::PlayPause => player.toggle_pause(),
                     MprisCommand::Stop => {
+                        app.cancel_playback_request();
                         player.stop();
                     }
                     MprisCommand::Next => {
                         if let Some(next_track) = app.next_queue_track() {
-                            play_track_with_direction(&mut app, next_track, None, None, PlayDirection::Next, 0, &kugou, &netease, &player, &cache, &tx);
+                            play_track_with_direction(&mut app, next_track, None, None, PlayDirection::Next, 0, &kugou, &netease, &cache, &tx);
                         }
                     }
                     MprisCommand::Previous => {
                         if let Some(prev_track) = app.prev_queue_track() {
-                            play_track_with_direction(&mut app, prev_track, None, None, PlayDirection::Prev, 0, &kugou, &netease, &player, &cache, &tx);
+                            play_track_with_direction(&mut app, prev_track, None, None, PlayDirection::Prev, 0, &kugou, &netease, &cache, &tx);
                         }
                     }
                     MprisCommand::Seek(offset_us) => {
@@ -625,11 +645,18 @@ async fn run_app(
                     BgEvent::SearchLoaded(res) => {
                         app.apply_search_page(res);
                     }
-                    BgEvent::TrackStarted { generation, track, pending_queue, lyrics, status } => {
+                    BgEvent::TrackFailed { generation, message } => {
                         if app.should_accept_started_track(generation) {
+                            app.playback_pending = false;
+                            app.set_status(format!("播放失败：{message}"));
+                        }
+                    }
+                    BgEvent::TrackReady { generation, audio, start_ms, track, pending_queue, lyrics, status } => {
+                        if app.should_accept_started_track(generation) {
+                            diagnostics.poll(&player);
+                            player.play_prepared(audio, track.duration_ms, start_ms);
                             app.commit_started_track(track, pending_queue, lyrics, status);
-                            let pos = player.snapshot().position_ms;
-                            let _ = app.snapshot_playback_state(pos).save_default();
+                            state_writer.submit(app.snapshot_playback_state(player.position_ms()));
                         }
                     }
                     BgEvent::LyricsLoaded { generation, provider, track_id, lines } => {
@@ -725,6 +752,7 @@ async fn run_app(
                     }
                     BgEvent::TrackUnavailableSkip { generation, title, reason_label, direction, skip_count } => {
                         if app.should_accept_started_track(generation) {
+                            app.playback_pending = false;
                             if let Some((target, next_skip_count)) = app.next_skip_target(direction, skip_count) {
                                 play_track_with_direction(
                                     &mut app,
@@ -735,7 +763,6 @@ async fn run_app(
                                     next_skip_count,
                                     &kugou,
                                     &netease,
-                                    &player,
                                     &cache,
                                     &tx,
                                 );
@@ -934,7 +961,7 @@ async fn run_app(
                                     if let Some(track) = app.queue.get(real_idx).cloned() {
                                         let pq = Some((app.queue.clone(), real_idx));
                                         app.close_queue_modal();
-                                        play_track(&mut app, track, pq, &kugou, &netease, &player, &cache, &tx);
+                                        play_track(&mut app, track, pq, &kugou, &netease, &cache, &tx);
                                     }
                                 }
                             }
@@ -1010,7 +1037,7 @@ async fn run_app(
                             let _ = sessions.save_default();
                         }
                     } else {
-                        handle_search_key(&mut app, key.code, key.modifiers, &kugou, &netease, &player, &cache, &local_lib_path, &tx);
+                        handle_search_key(&mut app, key.code, key.modifiers, &kugou, &netease, &cache, &local_lib_path, &tx);
                     }
                 } else if app.fullscreen_now_playing {
                     handle_fullscreen_key(&mut app, key.code, key.modifiers, &mut sessions, &kugou, &netease, &player, &cache, &local_lib_path, &tx);
@@ -1031,9 +1058,11 @@ async fn run_app(
         if app.should_quit {
             app.sync_to_session(&mut sessions, player.volume());
             let _ = sessions.save_default();
-            let pos = player.snapshot().position_ms;
-            let _ = app.snapshot_playback_state(pos).save_default();
+            app.cancel_playback_request();
+            diagnostics.poll(&player);
+            let final_state = app.snapshot_playback_state(player.position_ms());
             player.stop();
+            state_writer.finish(final_state).await?;
             break;
         }
     }
@@ -1537,7 +1566,6 @@ fn handle_search_key(
     mods: KeyModifiers,
     kugou: &Arc<KugouLiteProvider>,
     netease: &Arc<NeteaseProvider>,
-    player: &AudioPlayer,
     cache: &CacheManager,
     local_lib_path: &std::path::Path,
     tx: &mpsc::UnboundedSender<BgEvent>,
@@ -1731,7 +1759,7 @@ fn handle_search_key(
                 if let Some(selected) = app.search_results.get(app.selected_search).cloned() {
                     match selected {
                         SearchItem::Track(track) => {
-                            play_track(app, track, None, kugou, netease, player, cache, tx);
+                            play_track(app, track, None, kugou, netease, cache, tx);
                             return;
                         }
                         SearchItem::Artist(artist) => {
@@ -2028,7 +2056,7 @@ fn handle_main_key(
         KeyCode::Char(' ') => {
             if app.focused_pane == FocusedPane::Sidebar && app.sidebar_multi_mode {
                 let entries = app.sidebar_entries();
-                let vis = app.visible_sidebar_indices();
+                let vis = app.sidebar_indices_for(&entries);
                 if let Some(&real_i) = vis.get(app.selected_sidebar) {
                     if entries.get(real_i).is_some_and(SidebarEntry::is_multi_selectable) {
                         AppState::toggle_mark_in(&mut app.marked_sidebar, app.selected_sidebar, vis.len());
@@ -2050,7 +2078,7 @@ fn handle_main_key(
             } else if app.restored_paused {
                 if let Some(track) = app.now_playing.clone() {
                     let seek_ms = app.take_pending_resume_seek();
-                    play_track_at(app, track, None, seek_ms, kugou, netease, player, cache, tx);
+                    play_track_at(app, track, None, seek_ms, kugou, netease, cache, tx);
                 }
             } else {
                 player.toggle_pause();
@@ -2058,12 +2086,12 @@ fn handle_main_key(
         }
         KeyCode::Char('<') | KeyCode::Char(',') => {
             if let Some(prev) = app.prev_queue_track() {
-                play_track_with_direction(app, prev, None, None, PlayDirection::Prev, 0, kugou, netease, player, cache, tx);
+                play_track_with_direction(app, prev, None, None, PlayDirection::Prev, 0, kugou, netease, cache, tx);
             }
         }
         KeyCode::Char('>') | KeyCode::Char('.') => {
             if let Some(next) = app.next_queue_track() {
-                play_track_with_direction(app, next, None, None, PlayDirection::Next, 0, kugou, netease, player, cache, tx);
+                play_track_with_direction(app, next, None, None, PlayDirection::Next, 0, kugou, netease, cache, tx);
             }
         }
         KeyCode::Char('m') => {
@@ -2090,7 +2118,7 @@ fn handle_main_key(
         KeyCode::Char('M') => {
             if app.focused_pane == FocusedPane::Sidebar {
                 let entries = app.sidebar_entries();
-                let vis = app.visible_sidebar_indices();
+                let vis = app.sidebar_indices_for(&entries);
                 let selectable: Vec<usize> = vis
                     .iter()
                     .enumerate()
@@ -2134,7 +2162,7 @@ fn handle_main_key(
         KeyCode::Char('a') => {
             if app.focused_pane == FocusedPane::Sidebar {
                 let entries = app.sidebar_entries();
-                let vis = app.visible_sidebar_indices();
+                let vis = app.sidebar_indices_for(&entries);
                 let idxs = AppState::selected_or_marked_indices(&app.marked_sidebar, app.selected_sidebar, vis.len());
                 let mut collections = Vec::new();
                 for vi in idxs {
@@ -2142,7 +2170,7 @@ fn handle_main_key(
                     match entries.get(ri).cloned() {
                         Some(SidebarEntry::ChildPlaylist { playlist: pl, .. })
                         | Some(SidebarEntry::Bookmarked(pl)) => {
-                            collections.push(CollectionRef::Playlist(pl));
+                            collections.push(CollectionRef::Playlist(pl.clone()));
                         }
                         Some(SidebarEntry::LeafAction { id, title }) => {
                             collections.push(CollectionRef::LeafAction {
@@ -2186,20 +2214,23 @@ fn handle_main_key(
         KeyCode::Char('*') => {
             if app.focused_pane == FocusedPane::Sidebar {
                 let entries = app.sidebar_entries();
-                let vis = app.visible_sidebar_indices();
+                let vis = app.sidebar_indices_for(&entries);
                 let idxs = AppState::selected_or_marked_indices(&app.marked_sidebar, app.selected_sidebar, vis.len());
                 let mut added_count = 0usize;
                 let mut removed_name = None;
-                for vi in idxs {
-                    let Some(i) = vis.get(vi).copied() else { continue };
-                    if let Some(SidebarEntry::ChildPlaylist { playlist: pl, .. }) | Some(SidebarEntry::Bookmarked(pl)) = entries.get(i).cloned() {
-                        if !app.local_library.is_bookmarked(pl.provider, &pl.id) {
-                            app.local_library.toggle_bookmark(pl);
-                            added_count += 1;
-                        } else if app.marked_sidebar.is_empty() {
-                            app.local_library.toggle_bookmark(pl.clone());
-                            removed_name = Some(pl.name);
-                        }
+                let playlists: Vec<_> = idxs.into_iter().filter_map(|vi| {
+                    match entries.get(*vis.get(vi)?)? {
+                        SidebarEntry::ChildPlaylist { playlist, .. } | SidebarEntry::Bookmarked(playlist) => Some((*playlist).clone()),
+                        _ => None,
+                    }
+                }).collect();
+                for pl in playlists {
+                    if !app.local_library.is_bookmarked(pl.provider, &pl.id) {
+                        app.local_library.toggle_bookmark(pl);
+                        added_count += 1;
+                    } else if app.marked_sidebar.is_empty() {
+                        app.local_library.remove_bookmark(pl.provider, &pl.id);
+                        removed_name = Some(pl.name);
                     }
                 }
                 let _ = app.local_library.save(local_lib_path);
@@ -2227,30 +2258,28 @@ fn handle_main_key(
         KeyCode::Char('R') if app.focused_pane == FocusedPane::Sidebar => {
             if let Some(ri) = app.real_sidebar_index(app.selected_sidebar) {
                 if let Some(SidebarEntry::Local(pl)) = app.sidebar_entries().get(ri).cloned() {
-                    app.open_rename_playlist_modal(pl.id, pl.name);
+                    app.open_rename_playlist_modal(pl.id.clone(), pl.name.clone());
                 }
             }
         }
         KeyCode::Char('d') if app.focused_pane == FocusedPane::Sidebar => {
             let entries = app.sidebar_entries();
-            let vis = app.visible_sidebar_indices();
+            let vis = app.sidebar_indices_for(&entries);
             let idxs = AppState::selected_or_marked_indices(&app.marked_sidebar, app.selected_sidebar, vis.len());
-            let mut removed = 0usize;
-            for vi in idxs {
-                let Some(i) = vis.get(vi).copied() else { continue };
-                match entries.get(i).cloned() {
-                    Some(SidebarEntry::Local(pl)) => {
-                        if app.local_library.delete_playlist(&pl.id) {
-                            removed += 1;
-                        }
-                    }
-                    Some(SidebarEntry::Bookmarked(pl)) => {
-                        if app.local_library.remove_bookmark(pl.provider, &pl.id) {
-                            removed += 1;
-                        }
-                    }
-                    _ => {}
+            let targets: Vec<_> = idxs.into_iter().filter_map(|vi| {
+                match entries.get(*vis.get(vi)?)? {
+                    SidebarEntry::Local(pl) => Some((None, pl.id.clone())),
+                    SidebarEntry::Bookmarked(pl) => Some((Some(pl.provider), pl.id.clone())),
+                    _ => None,
                 }
+            }).collect();
+            let mut removed = 0usize;
+            for (source, id) in targets {
+                let deleted = match source {
+                    Some(provider) => app.local_library.remove_bookmark(provider, &id),
+                    None => app.local_library.delete_playlist(&id),
+                };
+                removed += usize::from(deleted);
             }
             if removed > 0 {
                 let _ = app.local_library.save(local_lib_path);
@@ -2489,8 +2518,8 @@ fn handle_main_key(
                     }
                     Some(SidebarEntry::GroupHint { .. }) => {}
                     Some(SidebarEntry::ChildPlaylist { playlist: pl, .. })
-                   
                     | Some(SidebarEntry::Bookmarked(pl)) => {
+                        let pl = pl.clone();
                         app.active_local_playlist_id = None;
                         app.active_external_playlist = Some(pl.clone());
                         if app.sidebar_drawer_open {
@@ -2511,6 +2540,7 @@ fn handle_main_key(
                         });
                     }
                     Some(SidebarEntry::Local(pl)) => {
+                        let pl = pl.clone();
                         app.clear_list_filter_if_target(FocusedPane::Main);
                         app.active_external_playlist = None;
                         app.active_local_playlist_id = Some(pl.id.clone());
@@ -2547,7 +2577,7 @@ fn handle_main_key(
             } else if let Some(real_idx) = app.real_main_track_index(app.selected_track) {
                 if let Some(track) = app.main_tracks.get(real_idx).cloned() {
                     let pq = Some((app.main_tracks.clone(), real_idx));
-                    play_track(app, track, pq, kugou, netease, player, cache, tx);
+                    play_track(app, track, pq, kugou, netease, cache, tx);
                 }
             } else if app.main_tracks.is_empty() {
                 if let Some(pl) = app.active_sidebar_items().get(app.selected_sidebar).cloned() {
@@ -2571,18 +2601,16 @@ fn handle_main_key(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn play_track(
     app: &mut AppState,
     track: Track,
     pending_queue: Option<(Vec<Track>, usize)>,
     kugou: &Arc<KugouLiteProvider>,
     netease: &Arc<NeteaseProvider>,
-    player: &AudioPlayer,
     cache: &CacheManager,
     tx: &mpsc::UnboundedSender<BgEvent>,
 ) {
-    play_track_at(app, track, pending_queue, None, kugou, netease, player, cache, tx);
+    play_track_at(app, track, pending_queue, None, kugou, netease, cache, tx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2593,7 +2621,6 @@ fn play_track_at(
     resume_seek_ms: Option<u64>,
     kugou: &Arc<KugouLiteProvider>,
     netease: &Arc<NeteaseProvider>,
-    player: &AudioPlayer,
     cache: &CacheManager,
     tx: &mpsc::UnboundedSender<BgEvent>,
 ) {
@@ -2606,7 +2633,6 @@ fn play_track_at(
         0,
         kugou,
         netease,
-        player,
         cache,
         tx,
     );
@@ -2622,7 +2648,6 @@ fn play_track_with_direction(
     skip_count: usize,
     kugou: &Arc<KugouLiteProvider>,
     netease: &Arc<NeteaseProvider>,
-    player: &AudioPlayer,
     cache: &CacheManager,
     tx: &mpsc::UnboundedSender<BgEvent>,
 ) {
@@ -2632,35 +2657,44 @@ fn play_track_with_direction(
     let cross_enabled = app.cross_source_fallback;
     let quality = app.quality;
     let playback_gen = app.next_playback_generation();
-    // Keep the currently playing track's lyrics intact until TrackStarted actually commits,
-    // so a failed stream resolve (e.g. copyright/VIP error 3) never wipes live lyrics. 
+    // Keep the currently playing track's lyrics intact until TrackReady is accepted,
+    // so a failed stream resolve (e.g. copyright/VIP error 3) never wipes live lyrics.
     app.status_message = format!("正在解析 [{}] {} ...", quality.short_label(), track.title);
 
-    let player_clone = player.clone();
     let c_audio = cache.clone();
     let tx_play = tx.clone();
     let mut track = track;
-    tokio::spawn(async move {
+    app.playback_pending = true;
+    let request = tokio::spawn(async move {
+        let fail = |message| {
+            let _ = tx_play.send(BgEvent::TrackFailed { generation: playback_gen, message });
+        };
         let mut lyrics_track: Track = track.clone();
         let mut lyrics_provider = provider.clone();
-        let (audio_path, status_label) = if track.provider == ProviderId::Local {
-            let raw_path = track
-                .extra
-                .get("local_path")
-                .cloned()
-                .unwrap_or_else(|| track.id.clone());
-            let pb = std::path::PathBuf::from(&raw_path);
-            if !pb.is_file() {
-                let _ = tx_play.send(BgEvent::Error(format!("本地文件不存在：{}", raw_path)));
-                return;
-            }
+        let cached = if track.provider == ProviderId::Local {
+            None
+        } else if let Some(path) = c_audio.existing_audio_path(track.provider, &track.id) {
+            // An empty or invalid old cache entry should not poison every retry.
+            AudioPlayer::prepare_file(path).await.ok()
+        } else {
+            None
+        };
+        let (audio, status_label) = if track.provider == ProviderId::Local {
+            let raw_path = track.extra.get("local_path").unwrap_or(&track.id);
+            let pb = std::path::PathBuf::from(raw_path);
+            let audio = match AudioPlayer::prepare_file(pb.clone()).await {
+                Ok(audio) => audio,
+                Err(e) => { fail(format!("无法播放本地文件 {raw_path}：{e}")); return; }
+            };
             if track.cover_url.is_none() {
                 let covers_dir = c_audio.root().join("covers");
-                track.cover_url = LocalProvider::materialize_cover_art_url(&pb, &covers_dir);
+                track.cover_url = tokio::task::spawn_blocking(move || {
+                    LocalProvider::materialize_cover_art_url(&pb, &covers_dir)
+                }).await.ok().flatten();
             }
-            (pb, format!("正在播放 [本地音乐] {}", track.title))
-        } else if let Some(cached_path) = c_audio.existing_audio_path(track.provider, &track.id) {
-            (cached_path, format!("正在播放 [缓存] {}", track.title))
+            (audio, format!("正在播放 [本地音乐] {}", track.title))
+        } else if let Some(audio) = cached {
+            (audio, format!("正在播放 [缓存] {}", track.title))
         } else {
             let mut resolved: Option<(sonata_core::StreamInfo, Option<String>, Option<Track>)> = None;
             let mut primary_err: Option<String> = None;
@@ -2786,7 +2820,7 @@ fn play_track_with_direction(
                     }
                 }
                 let err_msg = primary_err.unwrap_or_else(|| format!("无法获取音频流: {}", track.title));
-                let _ = tx_play.send(BgEvent::Error(err_msg));
+                fail(err_msg);
                 return;
             };
 
@@ -2804,19 +2838,14 @@ fn play_track_with_direction(
                 lyrics_provider = active_provider_arc(&kugou_clone, &netease_clone, alt.provider);
             }
 
-            // Stream directly to disk cache (or temp file for cross-source fallback) to avoid holding full track in RAM.
-            let dest_path = if alt_track.is_none() {
-                let _ = c_audio.ensure_audio_dir();
-                c_audio.audio_path(track.provider, &track.id)
-            } else {
-                std::env::temp_dir().join("sonata_current_stream.bin")
+            let dest = alt_track.is_none().then(|| c_audio.audio_path(track.provider, &track.id));
+            let audio = match AudioPlayer::prepare_download(&info.url, dest.as_deref()).await {
+                Ok(audio) => audio,
+                Err(e) => { fail(e.to_string()); return; }
             };
-            if let Err(e) = AudioPlayer::download_to_file(&info.url, &dest_path).await {
-                let _ = tx_play.send(BgEvent::Error(e.to_string()));
-                return;
-            }
-            if alt_track.is_none() {
-                let _ = c_audio.evict();
+            if dest.is_some() {
+                let cache = c_audio.clone();
+                tokio::task::spawn_blocking(move || { let _ = cache.evict(); });
             }
             let label = if let Some(cs) = cross_status {
                 cs
@@ -2828,35 +2857,28 @@ fn play_track_with_direction(
                     _ => format!("正在播放 [{}] {}", quality.short_label(), track.title),
                 }
             };
-            (dest_path, label)
+            (audio, label)
         };
 
-        if let Err(e) = player_clone.play_file(audio_path, track.duration_ms).await {
-            let _ = tx_play.send(BgEvent::Error(e.to_string()));
-            return;
-        }
-        if let Some(seek_ms) = resume_seek_ms {
-            if seek_ms > 0 {
-                player_clone.seek_to(seek_ms);
-            }
-        }
-
-        // Only now commit `now_playing` + `queue_index`, then load lyrics for the confirmed track.
+        // The UI owns the generation check and the audio commit as one operation.
         // Local tracks always read directly from disk (sidecar .lrc / embedded tag) to avoid stale cache.
         let cached_lyrics = if track.provider == ProviderId::Local {
             None
         } else {
             c_audio.get_lyrics(track.provider, &track.id)
         };
-        let _ = tx_play.send(BgEvent::TrackStarted {
+        let needs_lyrics = cached_lyrics.is_none();
+        if tx_play.send(BgEvent::TrackReady {
+            audio,
+            start_ms: resume_seek_ms.unwrap_or(0),
             generation: playback_gen,
             track: track.clone(),
             pending_queue,
-            lyrics: cached_lyrics.clone().or_else(|| Some(Vec::new())),
+            lyrics: Some(cached_lyrics.unwrap_or_default()),
             status: status_label,
-        });
+        }).is_err() { return; }
 
-        if cached_lyrics.is_none() {
+        if needs_lyrics {
             let primary_lines = provider.lyrics(&track).await.ok().unwrap_or_default();
             if !primary_lines.is_empty() {
                 if track.provider != ProviderId::Local {
@@ -2885,6 +2907,7 @@ fn play_track_with_direction(
             }
         }
     });
+    app.playback_task = Some(request.abort_handle());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3111,7 +3134,7 @@ fn handle_mouse_event(
                         },
                         5 => {
                             let presets = sonata_core::CACHE_CAP_PRESETS;
-                            let cur = presets.iter().position(|&p| p == cache.stats().cap_bytes).unwrap_or(0);
+                            let cur = presets.iter().position(|&p| p == cache.cap_bytes()).unwrap_or(0);
                             let next_cap = presets[(cur + 1) % presets.len()];
                             if cache.set_cap_bytes(next_cap).is_ok() {
                                 sessions.cache_cap_bytes = next_cap;
@@ -3165,7 +3188,7 @@ fn handle_mouse_event(
                             if let Some(track) = app.queue.get(real_idx).cloned() {
                                 let pq = Some((app.queue.clone(), real_idx));
                                 app.close_queue_modal();
-                                play_track(app, track, pq, kugou, netease, player, cache, tx);
+                                play_track(app, track, pq, kugou, netease, cache, tx);
                             }
                         }
                     }
@@ -3186,7 +3209,7 @@ fn handle_mouse_event(
                     app.search_focus = SearchFocus::Results;
                     app.selected_search = idx;
                     if was_same {
-                        handle_search_key(app, KeyCode::Enter, KeyModifiers::NONE, kugou, netease, player, cache, local_lib_path, tx);
+                        handle_search_key(app, KeyCode::Enter, KeyModifiers::NONE, kugou, netease, cache, local_lib_path, tx);
                     }
                 } else if !AppState::hit_rect(areas.search_modal, col, row) {
                     app.show_search = false;
@@ -3282,20 +3305,20 @@ fn handle_mouse_event(
             }
             if AppState::hit_rect(areas.prev_btn_area, col, row) {
                 if let Some(prev) = app.prev_queue_track() {
-                    play_track_with_direction(app, prev, None, None, PlayDirection::Prev, 0, kugou, netease, player, cache, tx);
+                    play_track_with_direction(app, prev, None, None, PlayDirection::Prev, 0, kugou, netease, cache, tx);
                 }
             } else if AppState::hit_rect(areas.play_pause_btn_area, col, row) {
                 if app.restored_paused {
                     if let Some(track) = app.now_playing.clone() {
                         let seek_ms = app.take_pending_resume_seek();
-                        play_track_at(app, track, None, seek_ms, kugou, netease, player, cache, tx);
+                        play_track_at(app, track, None, seek_ms, kugou, netease, cache, tx);
                     }
                 } else {
                     player.toggle_pause();
                 }
             } else if AppState::hit_rect(areas.next_btn_area, col, row) {
                 if let Some(next) = app.next_queue_track() {
-                    play_track_with_direction(app, next, None, None, PlayDirection::Next, 0, kugou, netease, player, cache, tx);
+                    play_track_with_direction(app, next, None, None, PlayDirection::Next, 0, kugou, netease, cache, tx);
                 }
             } else if AppState::hit_rect(areas.progress_bar, col, row) {
                 if let Some(track) = app.now_playing.as_ref() {
@@ -3777,11 +3800,11 @@ mod fullscreen_tests {
         app.open_search();
         app.search_focus = SearchFocus::Results;
         app.search_query_dirty = false;
-        handle_search_key(&mut app, KeyCode::Char('s'), KeyModifiers::NONE, &kugou, &netease, &player, &cache, &local_lib_path, &tx);
+        handle_search_key(&mut app, KeyCode::Char('s'), KeyModifiers::NONE, &kugou, &netease, &cache, &local_lib_path, &tx);
         assert!(!app.show_source_modal, "plain s must not open source modal inside search");
-        handle_search_key(&mut app, KeyCode::Char('f'), KeyModifiers::NONE, &kugou, &netease, &player, &cache, &local_lib_path, &tx);
+        handle_search_key(&mut app, KeyCode::Char('f'), KeyModifiers::NONE, &kugou, &netease, &cache, &local_lib_path, &tx);
         assert!(!app.fullscreen_now_playing, "plain f must not trigger fullscreen inside search");
-        handle_search_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL, &kugou, &netease, &player, &cache, &local_lib_path, &tx);
+        handle_search_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL, &kugou, &netease, &cache, &local_lib_path, &tx);
         assert!(app.show_source_modal, "Ctrl+s must open source modal inside search");
         app.close_source_modal();
         app.close_search();

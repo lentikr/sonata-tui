@@ -71,7 +71,9 @@ fn parse_timestamp(tag: &str) -> Option<u64> {
         }
     };
 
-    Some(mins * 60_000 + secs * 1_000 + frac_ms)
+    mins.checked_mul(60_000)?
+        .checked_add(secs.checked_mul(1_000)?)?
+        .checked_add(frac_ms)
 }
 
 /// Binary searches for the active lyric line index at `position_ms`.
@@ -91,6 +93,13 @@ pub fn current_lyric_index(lines: &[LyricLine], position_ms: u64) -> Option<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflowing_timestamp_does_not_abort_lyrics_loading() {
+        let lines = parse_lrc("[18446744073709551615:00]bad\n[00:02]ok");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "ok");
+    }
 
     #[test]
     fn parses_standard_and_multi_timestamp_lrc() {

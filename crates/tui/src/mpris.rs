@@ -32,7 +32,6 @@ pub struct MprisState {
 mod imp {
     use super::{MprisCommand, MprisState};
     use mpris_server::{Metadata, PlaybackStatus, Player, Time, TrackId};
-    use std::time::Duration;
     use tokio::sync::{mpsc, watch};
 
     pub struct MprisHandle {
@@ -201,7 +200,6 @@ mod imp {
                                         st.position_ms.saturating_mul(1000) as i64,
                                     ));
                                 }
-                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                             }
                         }
                     });
@@ -210,6 +208,43 @@ mod imp {
             Self {
                 state_tx: Some(state_tx),
             }
+        }
+
+        /// Avoid cloning metadata and waking the D-Bus thread at visualizer FPS.
+        pub fn should_update(
+            &self,
+            playing: bool,
+            paused: bool,
+            volume: f32,
+            pos: u64,
+            track: Option<&sonata_core::Track>,
+            cover: bool,
+        ) -> bool {
+            let Some(tx) = self.state_tx.as_ref().filter(|tx| !tx.is_closed()) else {
+                return false;
+            };
+            let prev = tx.borrow();
+            if prev.volume != volume as f64 || prev.has_track != track.is_some() {
+                return true;
+            }
+            let Some(track) = track else {
+                return false;
+            };
+            prev.is_playing != playing
+                || prev.is_paused != paused
+                || prev.position_ms.abs_diff(pos) >= 200
+                || (!playing && prev.position_ms != pos)
+                || prev
+                    .track_id
+                    .strip_prefix(track.provider.key())
+                    .and_then(|s| s.strip_prefix('_'))
+                    != Some(track.id.as_str())
+                || prev.art_url.as_ref()
+                    != if cover {
+                        track.cover_url.as_ref()
+                    } else {
+                        None
+                    }
         }
 
         pub fn update(&self, state: MprisState) {
@@ -229,10 +264,7 @@ mod imp {
                 sanitize_object_path("kugou-lite:abc-123/xyz"),
                 "/org/mpris/MediaPlayer2/Track/kugou_lite_abc_123_xyz"
             );
-            assert_eq!(
-                sanitize_object_path(""),
-                "/org/mpris/MediaPlayer2/Track/0"
-            );
+            assert_eq!(sanitize_object_path(""), "/org/mpris/MediaPlayer2/Track/0");
         }
 
         #[test]
@@ -263,7 +295,10 @@ mod imp {
                 ..st_no_art
             };
             let meta2 = build_metadata(&st_with_art);
-            assert_eq!(meta2.art_url(), Some("https://example.com/cover.jpg".to_string()));
+            assert_eq!(
+                meta2.art_url(),
+                Some("https://example.com/cover.jpg".to_string())
+            );
         }
 
         #[test]
@@ -297,6 +332,18 @@ mod imp {
     impl MprisHandle {
         pub fn spawn(_cmd_tx: mpsc::UnboundedSender<MprisCommand>) -> Self {
             Self
+        }
+
+        pub fn should_update(
+            &self,
+            _: bool,
+            _: bool,
+            _: f32,
+            _: u64,
+            _: Option<&sonata_core::Track>,
+            _: bool,
+        ) -> bool {
+            false
         }
 
         pub fn update(&self, _state: MprisState) {}

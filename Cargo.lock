@@ -2704,19 +2704,20 @@ dependencies = [
 
 [[package]]
 name = "sonata-audio"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "cpal",
  "reqwest",
  "rustfft",
  "symphonia",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
 
 [[package]]
 name = "sonata-core"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "dirs",
@@ -2724,12 +2725,13 @@ dependencies = [
  "qrcode",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "sonata-provider-kugou-lite"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2746,7 +2748,7 @@ dependencies = [
 
 [[package]]
 name = "sonata-provider-local"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "lofty",
@@ -2757,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "sonata-provider-netease"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2779,13 +2781,14 @@ dependencies = [
 
 [[package]]
 name = "sonata-tui"
-version = "1.9.4"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "crossterm",
  "dirs",
  "futures",
  "mpris-server",
+ "rand 0.8.8",
  "ratatui",
  "serde",
  "serde_json",

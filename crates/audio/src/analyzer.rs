@@ -1,5 +1,6 @@
-use rustfft::{num_complex::Complex, FftPlanner};
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::f32::consts::PI;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const FFT_SIZE: usize = 1024;
@@ -17,7 +18,7 @@ const MONSTERCAT_FALLOFF: f32 = 0.68;
 /// Floor for adaptive auto-gain envelope so silence never amplifies noise floor.
 const AUTO_GAIN_FLOOR: f32 = 0.18;
 
-/// Snapshot of real-time audio visualization data shared between decoder thread and TUI.
+/// Snapshot of real-time audio visualization data at the playback cursor.
 #[derive(Debug, Clone)]
 pub struct AudioSnapshot {
     /// Downsampled mono PCM waveform in `[-1.0, 1.0]`.
@@ -56,7 +57,9 @@ pub struct Analyzer {
     bands: usize,
     waveform_points: usize,
     window: Vec<f32>,
-    planner: FftPlanner<f32>,
+    fft: Arc<dyn Fft<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
+    bin_ranges: Vec<std::ops::Range<usize>>,
     /// Sliding ring-style history holding the most recent `fft_size` mono samples.
     sliding_pcm: Vec<f32>,
     prev_spectrum: Vec<f32>,
@@ -65,7 +68,6 @@ pub struct Analyzer {
     rolling_peak: f32,
     scratch_raw: Vec<f32>,
     scratch_spatial: Vec<f32>,
-    scratch_bands: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
     magnitudes: Vec<f32>,
     last_analyze_at: Option<Instant>,
@@ -79,12 +81,25 @@ impl Analyzer {
         let window = (0..fft_size)
             .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (fft_size - 1) as f32).cos()))
             .collect();
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(fft_size);
+        let fft_scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
+        let nyquist = fft_size / 2;
+        let ratio = ((nyquist - 1) as f32).powf(1.0 / bands as f32);
+        let bin_ranges = (0..bands)
+            .map(|b| {
+                let lo = (ratio.powi(b as i32).floor() as usize).min(nyquist - 1);
+                let hi = (ratio.powi(b as i32 + 1).ceil() as usize).clamp(lo + 1, nyquist);
+                lo..hi
+            })
+            .collect();
         Self {
             fft_size,
             bands,
             waveform_points,
             window,
-            planner: FftPlanner::new(),
+            fft,
+            fft_scratch,
+            bin_ranges,
             sliding_pcm: vec![0.0; fft_size],
             prev_spectrum: vec![0.0; bands],
             peak_hold: vec![0.0; bands],
@@ -92,7 +107,6 @@ impl Analyzer {
             rolling_peak: 0.72,
             scratch_raw: vec![0.0; bands],
             scratch_spatial: vec![0.0; bands],
-            scratch_bands: vec![0.0; bands],
             fft_buf: vec![Complex::new(0.0, 0.0); fft_size],
             magnitudes: vec![0.0; fft_size / 2],
             last_analyze_at: None,
@@ -156,7 +170,9 @@ impl Analyzer {
         let step = (self.sliding_pcm.len() as f32 / self.waveform_points as f32).max(1.0);
         for i in 0..self.waveform_points {
             let idx = ((i as f32 * step) as usize).min(self.sliding_pcm.len() - 1);
-            snapshot.waveform.push(self.sliding_pcm[idx].clamp(-1.0, 1.0));
+            snapshot
+                .waveform
+                .push(self.sliding_pcm[idx].clamp(-1.0, 1.0));
         }
 
         // Hann-windowed overlapping FFT (reuses pre-allocated buffers for zero per-frame allocs).
@@ -169,28 +185,25 @@ impl Analyzer {
             dst.im = 0.0;
         }
 
-        let fft = self.planner.plan_fft_forward(self.fft_size);
-        fft.process(&mut self.fft_buf);
+        self.fft
+            .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
 
         let nyquist_bins = self.fft_size / 2;
         let inv_norm = 1.0 / (self.fft_size as f32 * 0.5);
-        for (dst, c) in self.magnitudes.iter_mut().zip(self.fft_buf[..nyquist_bins].iter()) {
+        for (dst, c) in self
+            .magnitudes
+            .iter_mut()
+            .zip(self.fft_buf[..nyquist_bins].iter())
+        {
             *dst = (c.re * c.re + c.im * c.im).sqrt() * inv_norm;
         }
         let magnitudes = &self.magnitudes;
 
         // Map bins logarithmically across `self.bands` bars with gentle high-frequency lift.
-        let min_bin = 1.0f32;
-        let max_bin = (nyquist_bins - 1).max(2) as f32;
-        let ratio = (max_bin / min_bin).powf(1.0 / self.bands as f32);
         let mut frame_max = 0.0f32;
-
-        for b in 0..self.bands {
-            let lo = (min_bin * ratio.powi(b as i32)).floor() as usize;
-            let hi = ((min_bin * ratio.powi(b as i32 + 1)).ceil() as usize)
-                .clamp(lo + 1, nyquist_bins);
+        for (b, bins) in self.bin_ranges.iter().enumerate() {
             let mut m = 0.0f32;
-            for &val in &magnitudes[lo..hi] {
+            for &val in &magnitudes[bins.clone()] {
                 if val > m {
                     m = val;
                 }
@@ -223,7 +236,11 @@ impl Analyzer {
 
         // 2. Gentle 3-tap smoothing + O(N) cava/monstercat neighbor falloff pass (zero alloc).
         for b in 0..self.bands {
-            let left = if b > 0 { self.scratch_raw[b - 1] } else { self.scratch_raw[b] };
+            let left = if b > 0 {
+                self.scratch_raw[b - 1]
+            } else {
+                self.scratch_raw[b]
+            };
             let center = self.scratch_raw[b];
             let right = if b + 1 < self.bands {
                 self.scratch_raw[b + 1]
@@ -259,17 +276,15 @@ impl Analyzer {
             } else {
                 let vel = (self.fall_vel[b] + gravity_accel).min(0.085);
                 self.fall_vel[b] = vel;
-                let decayed = (prev * decay_keep - vel * 0.35).max(target);
-                decayed
+                (prev * decay_keep - vel * 0.35).max(target)
             }
             .clamp(0.0, 1.0);
-            self.scratch_bands[b] = smoothed;
             self.prev_spectrum[b] = smoothed;
         }
 
         let peak_drop = 0.008 * frames;
         for b in 0..self.bands {
-            let val = self.scratch_bands[b];
+            let val = self.prev_spectrum[b];
             if val >= self.peak_hold[b] {
                 self.peak_hold[b] = val;
             } else {
@@ -277,7 +292,7 @@ impl Analyzer {
             }
         }
         snapshot.spectrum.clear();
-        snapshot.spectrum.extend_from_slice(&self.scratch_bands);
+        snapshot.spectrum.extend_from_slice(&self.prev_spectrum);
         snapshot.peak_spectrum.clear();
         snapshot.peak_spectrum.extend_from_slice(&self.peak_hold);
     }
@@ -289,8 +304,8 @@ impl Analyzer {
         for i in 0..copy_len {
             buffer[i].re = samples[i] * self.window[i];
         }
-        let fft = self.planner.plan_fft_forward(self.fft_size);
-        fft.process(&mut buffer);
+        self.fft
+            .process_with_scratch(&mut buffer, &mut self.fft_scratch);
 
         let nyquist = self.fft_size / 2;
         let (peak_bin, _) = buffer[1..nyquist]
@@ -349,18 +364,30 @@ mod tests {
         // Single 16ms frame of loud impulse rises strongly (fast attack).
         analyzer.analyze_with_dt(&loud, sample_rate, 1.0 / 60.0, &mut snap);
         let peak_after_hit = snap.spectrum.iter().copied().fold(0.0f32, f32::max);
-        assert!(peak_after_hit > 0.45, "fast attack should rise sharply, got {}", peak_after_hit);
+        assert!(
+            peak_after_hit > 0.45,
+            "fast attack should rise sharply, got {}",
+            peak_after_hit
+        );
 
         // Consecutive silent frames decay smoothly, never snapping to 0 in one frame.
         analyzer.analyze_with_dt(&silence, sample_rate, 1.0 / 60.0, &mut snap);
         let after_1 = snap.spectrum.iter().copied().fold(0.0f32, f32::max);
-        assert!(after_1 > peak_after_hit * 0.70 && after_1 < peak_after_hit,
-            "first decay frame should fall smoothly: peak={}, after_1={}", peak_after_hit, after_1);
+        assert!(
+            after_1 > peak_after_hit * 0.70 && after_1 < peak_after_hit,
+            "first decay frame should fall smoothly: peak={}, after_1={}",
+            peak_after_hit,
+            after_1
+        );
 
         analyzer.analyze_with_dt(&silence, sample_rate, 1.0 / 60.0, &mut snap);
         let after_2 = snap.spectrum.iter().copied().fold(0.0f32, f32::max);
-        assert!(after_2 > 0.0 && after_2 < after_1,
-            "second decay frame should continue falling: after_1={}, after_2={}", after_1, after_2);
+        assert!(
+            after_2 > 0.0 && after_2 < after_1,
+            "second decay frame should continue falling: after_1={}, after_2={}",
+            after_1,
+            after_2
+        );
     }
 
     #[test]
@@ -384,7 +411,11 @@ mod tests {
             .map(|(i, _)| i)
             .unwrap();
         let peak_val = snap.spectrum[max_idx];
-        assert!(peak_val > 0.35, "auto-gain should lift quiet track: {}", peak_val);
+        assert!(
+            peak_val > 0.35,
+            "auto-gain should lift quiet track: {}",
+            peak_val
+        );
         // Monstercat falloff keeps immediate neighbors sculpted instead of dropping sharply to zero.
         if max_idx > 0 {
             assert!(snap.spectrum[max_idx - 1] >= peak_val * 0.55);

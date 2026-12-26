@@ -4,7 +4,7 @@
 
 **轻量、纯 Rust 的跨平台终端音乐播放器 — 整合网易云音乐、酷狗概念版与本地音乐。**
 
-[![Version](https://img.shields.io/badge/version-v1.9.9-58a6ff?style=flat-square)](https://github.com/lentikr/sonata-tui/releases)
+[![Version](https://img.shields.io/badge/version-v2.0.0-58a6ff?style=flat-square)](https://github.com/lentikr/sonata-tui/releases)
 [![Rust](https://img.shields.io/badge/rust-pure%20Rust-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-8957e5?style=flat-square)](#安装与构建)
@@ -27,6 +27,8 @@
 `sonata-tui` 是一款以**低内存占用、零 C/FFmpeg 依赖、高响应度鼠标+键盘交互**为核心目标的终端音乐播放器，基于 `ratatui` + `symphonia` + `cpal` + `rustfft` + `lofty` 构建。
 
 ---
+
+本次修改的复现步骤、实机试听和日志字段见 [工程审查与试听指南](docs/engineering-review.md)。
 
 ## 核心特性
 

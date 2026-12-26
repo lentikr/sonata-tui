@@ -1136,7 +1136,7 @@ fn draw_main_area(
 fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &mut LayoutAreas) {
     let theme = &app.theme;
     let entries = app.sidebar_entries();
-    let vis_indices = app.visible_sidebar_indices();
+    let vis_indices = app.sidebar_indices_for(&entries);
     let sb_total = vis_indices.len();
     let sb_page = AppState::compact_page_label(app.selected_sidebar, sb_total, app.sidebar_visible_rows);
     let sb_sel = AppState::multi_mode_badge(app.sidebar_multi_mode, app.marked_sidebar.len());
@@ -1231,6 +1231,8 @@ fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &mut L
     let items: Vec<ListItem<'_>> = vis_indices
         .iter()
         .enumerate()
+        .skip(off)
+        .take(list_area.height as usize)
         .filter_map(|(i, &real_idx)| entries.get(real_idx).map(|entry| (i, entry)))
         .map(|(i, entry)| {
             let selected = i == app.selected_sidebar;
@@ -1400,18 +1402,14 @@ fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &mut L
         .collect();
 
     areas.sidebar_offset = off;
-    let mut state = ListState::default().with_offset(off);
-    if sb_total > 0 {
-        state.select(Some(sel));
-    }
-    frame.render_stateful_widget(List::new(items), list_area, &mut state);
-    areas.sidebar_offset = state.offset();
+    frame.render_widget(List::new(items), list_area);
 }
 
 fn draw_center_list(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &mut LayoutAreas) {
     let theme = &app.theme;
     if app.showing_albums {
-        let vis_albums = app.visible_main_album_indices();
+        let vis_albums = crate::viewport::Rows::new(app.drill_albums.len(),
+            app.is_filter_applied_to(FocusedPane::Main).then(|| app.visible_main_album_indices()));
         let filter_badge = if app.is_filter_applied_to(FocusedPane::Main) {
             format!(" · 筛选:{}", app.list_filter_query.trim())
         } else {
@@ -1419,10 +1417,10 @@ fn draw_center_list(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &m
         };
         let title = format!("{} ({} 张专辑{} · Esc 返回)", app.main_title, vis_albums.len(), filter_badge);
         let inner = draw_corner_panel(frame, area, title, true, theme);
-        let items: Vec<ListItem<'_>> = vis_albums
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &real_idx)| app.drill_albums.get(real_idx).map(|a| (i, a)))
+        let off = AppState::keep_scroll_offset(app.main_scroll_offset, app.selected_album,
+            vis_albums.len(), inner.height as usize);
+        let items: Vec<ListItem<'_>> = vis_albums.window(off, inner.height as usize)
+            .filter_map(|(i, real_idx)| app.drill_albums.get(real_idx).map(|a| (i, a)))
             .map(|(i, a)| {
                 let selected = i == app.selected_album;
                 let hovered = app.hovered_target == Some(HoverTarget::MainRow(i));
@@ -1444,11 +1442,8 @@ fn draw_center_list(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &m
                 .style(style)
             })
             .collect();
-        let mut state = ListState::default();
-        if !vis_albums.is_empty() {
-            state.select(Some(app.selected_album.min(vis_albums.len() - 1)));
-        }
-        frame.render_stateful_widget(List::new(items), inner, &mut state);
+        areas.main_offset = off;
+        frame.render_widget(List::new(items), inner);
         return;
     }
 
@@ -1472,7 +1467,8 @@ fn draw_center_list(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &m
         return;
     }
 
-    let vis_tracks = app.visible_main_track_indices();
+    let vis_tracks = crate::viewport::Rows::new(app.main_tracks.len(),
+        app.is_filter_applied_to(FocusedPane::Main).then(|| app.visible_main_track_indices()));
     let vis_total = vis_tracks.len();
     let page = AppState::page_label(app.selected_track, vis_total, app.main_visible_rows);
     let sel_badge = AppState::multi_mode_badge(app.main_multi_mode, app.marked_tracks.len());
@@ -1489,7 +1485,6 @@ fn draw_center_list(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &m
 
     // Strictly budgeted pigma-inspired column layout:
     // marker(2) + chk(0|4) + #(0|num_col_w) + src(0|5 mixed-only) + 歌曲(flex) + gap(2) + 歌手(capped) + gap(2) + 时长(fixed 5)
-    let is_mixed = app.main_tracks_is_mixed();
     let num_col_w = if app.show_nums_main {
         AppState::format_row_number(vis_total.max(1), vis_total.max(1)).width()
     } else {
@@ -1497,7 +1492,6 @@ fn draw_center_list(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &m
     };
     let dur_col_w = 5usize; // exact width of "04:37" — NEVER truncated!
     let chk_col_w = if !app.main_multi_mode && app.marked_tracks.is_empty() { 0 } else { 4 };
-    let _ = is_mixed;
     let src_col_w = 2; // Fixed 2-cell slot (1-col icon + 1 space gap) before every song title
     let fixed_w = 2 + chk_col_w + num_col_w + src_col_w + 2 + 2 + dur_col_w;
     let remaining = (inner.width as usize).saturating_sub(fixed_w);
@@ -1541,10 +1535,8 @@ fn draw_center_list(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &m
     let sel = if vis_total == 0 { 0 } else { app.selected_track.min(vis_total - 1) };
     let off = AppState::keep_scroll_offset(app.main_scroll_offset, sel, vis_total, inner_h);
 
-    let items: Vec<ListItem<'_>> = vis_tracks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &real_idx)| app.main_tracks.get(real_idx).map(|t| (i, t)))
+    let items: Vec<ListItem<'_>> = vis_tracks.window(off, inner_h)
+        .filter_map(|(i, real_idx)| app.main_tracks.get(real_idx).map(|t| (i, t)))
         .map(|(i, t)| {
             let selected = i == app.selected_track;
             let hovered = app.hovered_target == Some(HoverTarget::MainRow(i));
@@ -1620,12 +1612,7 @@ fn draw_center_list(frame: &mut Frame<'_>, area: Rect, app: &AppState, areas: &m
         .collect();
 
     areas.main_offset = off;
-    let mut state = ListState::default().with_offset(off);
-    if vis_total > 0 {
-        state.select(Some(sel));
-    }
-    frame.render_stateful_widget(List::new(items), list_area, &mut state);
-    areas.main_offset = state.offset();
+    frame.render_widget(List::new(items), list_area);
 }
 
 fn braille_bit(sub_x: usize, sub_y_from_top: usize) -> u8 {
@@ -1682,13 +1669,13 @@ fn fractional_block_char(frac: f32) -> &'static str {
     }
 }
 
-/// Smoothly resample FFT bands via linear interpolation.
-fn resample_bars(src: &[f32], target: usize) -> Vec<f32> {
+/// Spectrum magnitudes use a zero floor. Waveform samples are signed.
+fn resample_display(src: &[f32], target: usize, floor: f32) -> Vec<f32> {
     if src.is_empty() || target == 0 {
         return vec![0.0; target];
     }
     if src.len() == 1 || target == 1 {
-        return vec![src[0].clamp(0.0, 1.0); target];
+        return vec![src[0].clamp(floor, 1.0); target];
     }
     let last = (src.len() - 1) as f32;
     let denom = (target - 1) as f32;
@@ -1698,27 +1685,7 @@ fn resample_bars(src: &[f32], target: usize) -> Vec<f32> {
             let lo = pos.floor() as usize;
             let hi = (lo + 1).min(src.len() - 1);
             let t = pos - lo as f32;
-            (src[lo] * (1.0 - t) + src[hi] * t).clamp(0.0, 1.0)
-        })
-        .collect()
-}
-
-fn resample_signed(src: &[f32], target: usize) -> Vec<f32> {
-    if src.is_empty() || target == 0 {
-        return vec![0.0; target];
-    }
-    if src.len() == 1 || target == 1 {
-        return vec![src[0].clamp(-1.0, 1.0); target];
-    }
-    let last = (src.len() - 1) as f32;
-    let denom = (target - 1) as f32;
-    (0..target)
-        .map(|i| {
-            let pos = (i as f32 / denom) * last;
-            let lo = pos.floor() as usize;
-            let hi = (lo + 1).min(src.len() - 1);
-            let t = pos - lo as f32;
-            (src[lo] * (1.0 - t) + src[hi] * t).clamp(-1.0, 1.0)
+            (src[lo] * (1.0 - t) + src[hi] * t).clamp(floor, 1.0)
         })
         .collect()
 }
@@ -1737,7 +1704,7 @@ fn draw_gradient_bars(
     }
 
     let num_bars = (inner.width / 2).max(1) as usize;
-    let vals = resample_bars(&snap.spectrum, num_bars);
+    let vals = resample_display(&snap.spectrum, num_bars, 0.0);
     let h = inner.height as usize;
 
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(h);
@@ -1787,7 +1754,7 @@ fn draw_oscilloscope(
     let ch = inner.height as usize;
     let pw = cw * 2;
     let ph = ch * 4;
-    let wave = resample_signed(&snap.waveform, pw);
+    let wave = resample_display(&snap.waveform, pw, -1.0);
 
     let mut bits = vec![0u8; cw * ch];
     let mid_y = (ph.saturating_sub(1)) as f32 * 0.5;
@@ -1856,7 +1823,7 @@ fn draw_circle_spectrum(
     };
     let base_r = max_r * (0.34 + bass * 0.14);
     let ray_count = (pw.max(48)).min(160);
-    let vals = resample_bars(&snap.spectrum, ray_count);
+    let vals = resample_display(&snap.spectrum, ray_count, 0.0);
 
     for (i, &val) in vals.iter().enumerate() {
         let angle = (i as f32 / ray_count as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
@@ -1914,7 +1881,7 @@ fn draw_particles_spectrum(
     let ch = inner.height as usize;
     let pw = cw * 2;
     let ph = ch * 4;
-    let vals = resample_bars(&snap.spectrum, pw);
+    let vals = resample_display(&snap.spectrum, pw, 0.0);
     let mut bits = vec![0u8; cw * ch];
 
     for px in 0..pw {
@@ -1974,7 +1941,7 @@ fn draw_mirror_bars(
     }
 
     let num_bars = (inner.width / 2).max(1) as usize;
-    let vals = resample_bars(&snap.spectrum, num_bars);
+    let vals = resample_display(&snap.spectrum, num_bars, 0.0);
     let h = inner.height as usize;
     let half = (h as f32 * 0.5).max(1.0);
 
@@ -2025,7 +1992,7 @@ fn draw_led_bars(
         return;
     }
     let num_bars = (inner.width / 2).max(1) as usize;
-    let vals = resample_bars(&snap.spectrum, num_bars);
+    let vals = resample_display(&snap.spectrum, num_bars, 0.0);
     let h = inner.height as usize;
 
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(h);
@@ -2508,7 +2475,8 @@ fn draw_queue_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
     let theme = &app.theme;
     areas.queue_modal = area;
 
-    let vis = app.visible_queue_indices();
+    let vis = crate::viewport::Rows::new(app.queue.len(),
+        (!app.queue_filter_query.trim().is_empty()).then(|| app.visible_queue_indices()));
     let total_vis = vis.len();
     let q_page = AppState::page_label(app.queue_cursor, total_vis, app.queue_visible_rows);
     let q_sel = AppState::multi_mode_badge(app.queue_multi_mode, app.marked_queue.len());
@@ -2520,7 +2488,7 @@ fn draw_queue_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
         return;
     }
 
-    if app.queue.is_empty() || vis.is_empty() {
+    if total_vis == 0 {
         let msg = if app.queue.is_empty() {
             "当前播放队列为空"
         } else {
@@ -2539,7 +2507,6 @@ fn draw_queue_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
 
     // Aligned column layout matching [2] Main list:
     // marker(2) + chk(0|4) + #(0|num_col_w) + src(0|5 mixed-only) + 歌曲(flex) + gap(2) + 歌手(capped) + gap(2) + 时长(fixed 5)
-    let _is_mixed = app.queue_tracks_is_mixed();
     let num_col_w = if app.show_nums_queue {
         AppState::format_row_number(app.queue.len().max(1), app.queue.len().max(1)).width()
     } else {
@@ -2597,10 +2564,8 @@ fn draw_queue_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
     let sel = app.queue_cursor.min(total_vis - 1);
     let off = AppState::keep_scroll_offset(app.queue_scroll_offset, sel, total_vis, inner_h);
 
-    let items: Vec<ListItem<'_>> = vis
-        .iter()
-        .enumerate()
-        .filter_map(|(vis_i, &real_i)| app.queue.get(real_i).map(|t| (vis_i, real_i, t)))
+    let items: Vec<ListItem<'_>> = vis.window(off, inner_h)
+        .filter_map(|(vis_i, real_i)| app.queue.get(real_i).map(|t| (vis_i, real_i, t)))
         .map(|(vis_i, real_i, t)| {
             let selected = vis_i == sel;
             let hovered = app.hovered_target == Some(HoverTarget::ModalRow(vis_i));
@@ -2677,10 +2642,8 @@ fn draw_queue_modal(frame: &mut Frame<'_>, app: &AppState, areas: &mut LayoutAre
         })
         .collect();
 
-    let mut state = ListState::default().with_offset(off);
-    state.select(Some(sel));
-    frame.render_stateful_widget(List::new(items), list_area, &mut state);
-    areas.queue_offset = state.offset();
+    areas.queue_offset = off;
+    frame.render_widget(List::new(items), list_area);
 }
 
 fn setting_row_icon(action_idx: usize, style: IconStyle) -> &'static str {

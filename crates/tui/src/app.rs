@@ -396,7 +396,7 @@ pub enum DiscoverGroup {
 }
 
 #[derive(Debug, Clone)]
-pub enum SidebarEntry {
+pub enum SidebarEntry<'a> {
     GroupHeader {
         group: DiscoverGroup,
         title: &'static str,
@@ -409,17 +409,17 @@ pub enum SidebarEntry {
     },
     ChildPlaylist {
         parent: DiscoverGroup,
-        playlist: Playlist,
+        playlist: &'a Playlist,
     },
     GroupHint {
         parent: DiscoverGroup,
         text: &'static str,
     },
-    Bookmarked(Playlist),
-    Local(LocalPlaylist),
+    Bookmarked(&'a Playlist),
+    Local(&'a LocalPlaylist),
 }
 
-impl SidebarEntry {
+impl SidebarEntry<'_> {
     /// Expandable parent group headers and hint rows are never multi-selectable.
     pub fn is_multi_selectable(&self) -> bool {
         !matches!(
@@ -677,6 +677,8 @@ pub struct AppState {
     pub pending_resume_seek_ms: Option<u64>,
     pub lyrics: Vec<LyricLine>,
     pub playback_generation: u64,
+    pub playback_task: Option<tokio::task::AbortHandle>,
+    pub playback_pending: bool,
     pub show_nums_sidebar: bool,
     pub show_nums_main: bool,
     pub show_nums_search: bool,
@@ -807,6 +809,8 @@ impl Default for AppState {
             pending_resume_seek_ms: None,
             lyrics: Vec::new(),
             playback_generation: 0,
+            playback_task: None,
+            playback_pending: false,
             show_nums_sidebar: true,
             show_nums_main: true,
             show_nums_search: true,
@@ -1105,10 +1109,13 @@ impl AppState {
     }
 
     pub fn tick_lyric_scroll_at(&mut self, position_ms: u64, now: Instant) {
-        let track_key = self.now_playing.as_ref().map(|t| (t.provider, t.id.clone()));
+        let track_key = self.now_playing.as_ref().map(|t| (t.provider, t.id.as_str()));
+        let last_key = self.lyric_scroll_track_key.as_ref().map(|(p, id)| (*p, id.as_str()));
         let target = self.active_lyric_idx(position_ms).unwrap_or(0) as f32;
-        if self.lyrics.is_empty() || track_key != self.lyric_scroll_track_key {
-            self.lyric_scroll_track_key = track_key;
+        if self.lyrics.is_empty() || track_key != last_key {
+            if track_key != last_key {
+                self.lyric_scroll_track_key = track_key.map(|(p, id)| (p, id.to_owned()));
+            }
             self.lyric_scroll_pos = target;
             self.lyric_scroll_last_at = Some(now);
             return;
@@ -1629,20 +1636,7 @@ impl AppState {
         self.hovered_target
     }
 
-    /// Returns true only when `main_tracks` contains tracks from more than one provider.
-    /// Returns true only when `queue` contains tracks from more than one provider.
-    pub fn queue_tracks_is_mixed(&self) -> bool {
-        let mut first: Option<ProviderId> = None;
-        for t in &self.queue {
-            match first {
-                None => first = Some(t.provider),
-                Some(p) if p != t.provider => return true,
-                _ => {}
-            }
-        }
-        false
-    }
-
+    #[cfg(test)]
     pub fn main_tracks_is_mixed(&self) -> bool {
         let mut first: Option<ProviderId> = None;
         for t in &self.main_tracks {
@@ -2158,7 +2152,10 @@ impl AppState {
     }
 
     pub fn visible_sidebar_indices(&self) -> Vec<usize> {
-        let entries = self.sidebar_entries();
+        self.sidebar_indices_for(&self.sidebar_entries())
+    }
+
+    pub fn sidebar_indices_for(&self, entries: &[SidebarEntry<'_>]) -> Vec<usize> {
         if !self.is_filter_applied_to(FocusedPane::Sidebar) {
             return (0..entries.len()).collect();
         }
@@ -2534,10 +2531,17 @@ impl AppState {
         self.qr_modal = None;
     }
 
-    /// Commits a track to `now_playing` / `queue` / `lyrics` ONLY after stream resolution succeeds,
-    /// ensuring failed resolves leave the currently playing track & lyrics intact.
-    pub fn next_playback_generation(&mut self) -> u64 {
+    /// Cancel outstanding work and invalidate results already in the event channel.
+    pub fn cancel_playback_request(&mut self) {
+        if let Some(task) = self.playback_task.take() {
+            task.abort();
+        }
+        self.playback_pending = false;
         self.playback_generation = self.playback_generation.wrapping_add(1);
+    }
+
+    pub fn next_playback_generation(&mut self) -> u64 {
+        self.cancel_playback_request();
         self.playback_generation
     }
 
@@ -2584,6 +2588,7 @@ impl AppState {
         } else {
             self.enqueue_and_select(track.clone());
         }
+        self.playback_pending = false;
         self.now_playing = Some(track);
         self.restored_paused = false;
         self.restored_position_ms = 0;
@@ -2786,21 +2791,16 @@ impl AppState {
         if direction == PlayDirection::Manual || skip_count >= max_skips {
             return None;
         }
-        let next = match direction {
-            PlayDirection::Next => {
-                let hist_len_before = self.play_history.len();
-                let t = self.next_queue_track()?;
-                // Don't pollute Shuffle `play_history` with the unplayable track we just skipped past.
-                if self.playback_mode == PlaybackMode::Shuffle
-                    && self.play_history.len() > hist_len_before
-                {
-                    self.play_history.pop();
-                }
-                t
-            }
-            PlayDirection::Prev => self.prev_queue_track()?,
+        // Scan candidates once even in repeat-one or shuffle mode. Retrying
+        // an unavailable entry must not add it to actual playback history.
+        let cur = self.queue_index.unwrap_or(0).min(self.queue.len() - 1);
+        let index = match direction {
+            PlayDirection::Next => (cur + 1) % self.queue.len(),
+            PlayDirection::Prev => cur.checked_sub(1).unwrap_or(self.queue.len() - 1),
             PlayDirection::Manual => return None,
         };
+        self.queue_index = Some(index);
+        let next = self.queue[index].clone();
         Some((next, skip_count + 1))
     }
 
@@ -2886,7 +2886,10 @@ impl AppState {
             PlaybackMode::Shuffle => {
                 if self.queue.len() > 1 {
                     self.push_play_history(cur);
-                    (cur + 1 + (self.queue.len() / 2).max(1)) % self.queue.len()
+                    use rand::Rng;
+                    // Uniformly choose one of the other entries without a retry loop.
+                    let pick = rand::thread_rng().gen_range(0..self.queue.len() - 1);
+                    pick + usize::from(pick >= cur)
                 } else {
                     0
                 }
@@ -2950,9 +2953,6 @@ impl AppState {
         self.marked_search.clear();
         self.search_loading = false;
         self.search_query_dirty = false;
-        if !self.search_results.is_empty() {
-            self.search_focus = SearchFocus::Results;
-        }
         self.search_focus = if self.search_results.is_empty() {
             SearchFocus::Input
         } else {
@@ -3068,7 +3068,7 @@ impl AppState {
     /// expanded Discover group's header row and the top visible row is a child of that group.
     pub fn sidebar_sticky_header(
         &self,
-        entries: &[SidebarEntry],
+        entries: &[SidebarEntry<'_>],
         vis_indices: &[usize],
         scroll_offset: usize,
     ) -> Option<(usize, DiscoverGroup)> {
@@ -3097,12 +3097,12 @@ impl AppState {
         self.sidebar_visible_rows.saturating_sub(reserve).max(1)
     }
 
-    fn push_discover_group(
+    fn push_discover_group<'a>(
         &self,
-        out: &mut Vec<SidebarEntry>,
+        out: &mut Vec<SidebarEntry<'a>>,
         group: DiscoverGroup,
         title: &'static str,
-        items: &[Playlist],
+        items: &'a [Playlist],
         needs_login_empty: bool,
     ) {
         let expanded = self.expanded_groups.contains(&group);
@@ -3130,14 +3130,14 @@ impl AppState {
                 for pl in items {
                     out.push(SidebarEntry::ChildPlaylist {
                         parent: group,
-                        playlist: pl.clone(),
+                        playlist: pl,
                     });
                 }
             }
         }
     }
 
-    pub fn sidebar_entries(&self) -> Vec<SidebarEntry> {
+    pub fn sidebar_entries(&self) -> Vec<SidebarEntry<'_>> {
         let mut out = Vec::new();
         match self.sidebar_mode {
             SidebarMode::Discover | SidebarMode::Library => {
@@ -3170,10 +3170,10 @@ impl AppState {
             }
             SidebarMode::Local => {
                 for pl in &self.local_library.bookmarked_playlists {
-                    out.push(SidebarEntry::Bookmarked(pl.clone()));
+                    out.push(SidebarEntry::Bookmarked(pl));
                 }
                 for pl in &self.local_library.custom_playlists {
-                    out.push(SidebarEntry::Local(pl.clone()));
+                    out.push(SidebarEntry::Local(pl));
                 }
             }
         }
@@ -4945,7 +4945,7 @@ mod tests {
         assert_eq!(app.lyrics[0].text, "达尔文 Live 歌词");
 
         // Simulate attempting to play track 367 (bumps generation), which then fails to resolve.
-        // Lyrics are NOT eagerly cleared before TrackStarted commits!
+        // Lyrics are NOT eagerly cleared before TrackReady is accepted!
         let g2 = app.next_playback_generation();
         assert_eq!(app.now_playing.as_ref().unwrap().id, "366");
         assert_eq!(app.lyrics[0].text, "达尔文 Live 歌词");
@@ -5002,11 +5002,46 @@ mod tests {
         let big_q: Vec<Track> = (0..6).map(|i| sample_track(&format!("q{}", i))).collect();
         s_app.set_queue_and_select(big_q, 0);
         s_app.playback_mode = PlaybackMode::Shuffle;
-        let _ = s_app.next_queue_track().unwrap(); // q0 -> q4 (history: [0])
+        let _ = s_app.next_queue_track().unwrap(); // history: [0]
         assert_eq!(s_app.play_history, vec![0]);
         let (_skipped_next, _) = s_app.next_skip_target(PlayDirection::Next, 0).unwrap();
-        // Skipped track q4 was NOT pushed onto history, so prev still goes straight back to q0.
+        // The skipped song did not enter the history stack.
         assert_eq!(s_app.play_history, vec![0]);
+    }
+
+    #[test]
+    fn stop_invalidates_queued_playback_and_lyric_results() {
+        let mut app = AppState::default();
+        let request = app.next_playback_generation();
+        app.playback_pending = true;
+        app.cancel_playback_request();
+        assert!(!app.playback_pending);
+        assert!(!app.should_accept_started_track(request));
+        assert!(!app.should_accept_lyrics(request, ProviderId::Local, "old"));
+    }
+
+    #[test]
+    fn two_track_shuffle_alternates_and_history_is_reversible() {
+        let mut app = AppState::default();
+        app.set_queue_and_select(vec![sample_track("a"), sample_track("b")], 0);
+        app.playback_mode = PlaybackMode::Shuffle;
+        assert_eq!(app.next_queue_track().unwrap().id, "b");
+        assert_eq!(app.next_queue_track().unwrap().id, "a");
+        assert_eq!(app.prev_queue_track().unwrap().id, "b");
+    }
+
+    #[test]
+    fn unavailable_track_scan_visits_each_alternative_once() {
+        for mode in [PlaybackMode::RepeatOne, PlaybackMode::Shuffle] {
+            let mut app = AppState::default();
+            app.set_queue_and_select((0..6).map(|n| sample_track(&n.to_string())).collect(), 4);
+            app.playback_mode = mode;
+            for (attempt, expected) in ["5", "0", "1", "2", "3"].into_iter().enumerate() {
+                assert_eq!(app.next_skip_target(PlayDirection::Next, attempt).unwrap().0.id, expected);
+            }
+            assert!(app.next_skip_target(PlayDirection::Next, 5).is_none());
+            assert!(app.play_history.is_empty());
+        }
     }
 
 }

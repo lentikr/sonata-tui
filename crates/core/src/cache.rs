@@ -134,7 +134,7 @@ impl CacheManager {
 
     pub fn existing_audio_path(&self, provider: ProviderId, track_id: &str) -> Option<PathBuf> {
         let p = self.audio_path(provider, track_id);
-        p.is_file().then_some(p)
+        p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0).then_some(p)
     }
 
     pub fn ensure_audio_dir(&self) -> Result<()> {
@@ -171,10 +171,7 @@ impl CacheManager {
         track_id: &str,
         lines: &[LyricLine],
     ) -> Result<()> {
-        fs::create_dir_all(self.lyrics_dir())?;
-        let p = self.lyrics_path(provider, track_id);
-        let raw = serde_json::to_string(lines)?;
-        fs::write(p, raw)?;
+        crate::storage::save_json(&self.lyrics_path(provider, track_id), &lines)?;
         Ok(())
     }
 
@@ -209,7 +206,10 @@ impl CacheManager {
 
         for entry in fs::read_dir(&audio_dir)? {
             let entry = entry?;
-            let meta = entry.metadata()?;
+            if !entry.file_name().to_string_lossy().ends_with(".bin") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
             if meta.is_file() {
                 let len = meta.len();
                 let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -243,6 +243,9 @@ fn dir_stats(dir: &Path) -> (usize, u64) {
     let mut count = 0usize;
     let mut bytes = 0u64;
     for entry in rd.flatten() {
+        if entry.file_name().to_string_lossy().ends_with(".part") {
+            continue;
+        }
         if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
                 count += 1;
@@ -348,4 +351,19 @@ mod tests {
         // Plain ASCII online track IDs stay backward compatible.
         assert_eq!(CacheManager::sanitize_key(ProviderId::Netease, "12345"), "netease_12345");
     }
+    #[test]
+    fn eviction_does_not_unlink_an_active_download() {
+        let cache = temp_cache("partial", 10);
+        cache.ensure_audio_dir().unwrap();
+        let part = cache.audio_dir().join("download.part");
+        fs::write(&part, [0; 512]).unwrap();
+        cache.put_audio(ProviderId::Netease, "ok", &[1; 8]).unwrap();
+        assert!(part.is_file());
+        assert_eq!(cache.stats().audio_count, 1);
+        assert_eq!(cache.stats().total_bytes, 8);
+        cache.put_audio(ProviderId::Netease, "bad", &[]).unwrap();
+        assert!(cache.existing_audio_path(ProviderId::Netease, "bad").is_none());
+        let _ = fs::remove_dir_all(cache.root());
+    }
+
 }

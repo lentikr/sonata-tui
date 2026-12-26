@@ -13,5 +13,6 @@ cpal = { workspace = true, optional = true }
 reqwest.workspace = true
 rustfft.workspace = true
 symphonia.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
