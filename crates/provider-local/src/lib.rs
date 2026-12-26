@@ -204,23 +204,61 @@ impl LocalProvider {
     }
 
     /// Reads embedded cover art from a local audio file, returning `(bytes, extension)`.
+    /// Prefers `CoverFront` across primary/fallback tags, falling back to the first available picture.
     pub fn extract_cover_art(path: &Path) -> Option<(Vec<u8>, &'static str)> {
         let tagged = Probe::open(path)
             .ok()?
             .options(ParseOptions::new())
             .read()
             .ok()?;
-        let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
-        let pic = tag.pictures().first()?;
-        let ext = match pic.mime_type() {
-            Some(lofty::picture::MimeType::Png) => "png",
-            Some(lofty::picture::MimeType::Jpeg) => "jpg",
-            Some(lofty::picture::MimeType::Gif) => "gif",
-            Some(lofty::picture::MimeType::Bmp) => "bmp",
-            Some(lofty::picture::MimeType::Tiff) => "tiff",
-            _ => "jpg",
-        };
+        let mut fallback_pic: Option<&lofty::picture::Picture> = None;
+        let ordered_tags = tagged
+            .primary_tag()
+            .into_iter()
+            .chain(tagged.first_tag())
+            .chain(tagged.tags());
+        let mut chosen: Option<&lofty::picture::Picture> = None;
+        for tag in ordered_tags {
+            let pics = tag.pictures();
+            if let Some(front) = pics
+                .iter()
+                .find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront)
+            {
+                chosen = Some(front);
+                break;
+            }
+            if fallback_pic.is_none() {
+                fallback_pic = pics.first();
+            }
+        }
+        let pic = chosen.or(fallback_pic)?;
+        if pic.data().is_empty() {
+            return None;
+        }
+        let ext = image_extension(pic.mime_type(), pic.data());
         Some((pic.data().to_vec(), ext))
+    }
+
+    /// Resolves a local track's cover art to a valid percent-encoded `file://` URI suitable for
+    /// MPRIS `mpris:artUrl`. Embedded art is extracted once into `covers_dir/cover_<hash>.<ext>`;
+    /// if absent, falls back to sidecar images (`<stem>.*`, `cover.*`, `folder.*`).
+    pub fn materialize_cover_art_url(audio_path: &Path, covers_dir: &Path) -> Option<String> {
+        let key = fnv1a_64_hex(&audio_path.to_string_lossy());
+        for ext in ["jpg", "png", "webp", "gif", "bmp", "tiff"] {
+            let cached = covers_dir.join(format!("cover_{}.{}", key, ext));
+            if cached.is_file() {
+                return Some(path_to_file_url(&cached));
+            }
+        }
+        if let Some((bytes, ext)) = Self::extract_cover_art(audio_path) {
+            if std::fs::create_dir_all(covers_dir).is_ok() {
+                let dest = covers_dir.join(format!("cover_{}.{}", key, ext));
+                if std::fs::write(&dest, &bytes).is_ok() {
+                    return Some(path_to_file_url(&dest));
+                }
+            }
+        }
+        find_sidecar_cover(audio_path).map(|p| path_to_file_url(&p))
     }
 
     /// Loads lyrics for a local audio file with strict priority:
@@ -267,6 +305,120 @@ fn plain_text_lyrics(raw: &str) -> Vec<LyricLine> {
             text: text.to_string(),
         })
         .collect()
+}
+
+fn image_extension(mime: Option<&lofty::picture::MimeType>, data: &[u8]) -> &'static str {
+    match mime {
+        Some(lofty::picture::MimeType::Png) => return "png",
+        Some(lofty::picture::MimeType::Jpeg) => return "jpg",
+        Some(lofty::picture::MimeType::Gif) => return "gif",
+        Some(lofty::picture::MimeType::Bmp) => return "bmp",
+        Some(lofty::picture::MimeType::Tiff) => return "tiff",
+        _ => {}
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        "jpg"
+    } else if data.starts_with(b"GIF8") {
+        "gif"
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "webp"
+    } else if data.starts_with(b"BM") {
+        "bmp"
+    } else if data.starts_with(b"II*\x00") || data.starts_with(b"MM\x00*") {
+        "tiff"
+    } else {
+        "jpg"
+    }
+}
+
+fn fnv1a_64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+/// Converts a local filesystem path into a valid RFC 3986 `file://` URI, percent-encoding spaces
+/// and non-ASCII UTF-8 bytes so Linux MPRIS clients (DMS / dux shell / playerctl) load it cleanly.
+pub fn path_to_file_url(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let raw = abs.to_string_lossy().replace('\\', "/");
+    let mut out = String::with_capacity(raw.len() + 16);
+    if raw.starts_with('/') {
+        out.push_str("file://");
+    } else {
+        out.push_str("file:///");
+    }
+    for &b in raw.as_bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hex = b"0123456789ABCDEF";
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn find_sidecar_cover(audio_path: &Path) -> Option<PathBuf> {
+    let dir = audio_path.parent()?;
+    let stem = audio_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_lowercase);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let ext_l = ext.to_lowercase();
+        if !matches!(ext_l.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+            continue;
+        }
+        candidates.push(p);
+    }
+    candidates.sort();
+    // Priority: <stem>.* > cover.* > folder.*
+    if let Some(ref st) = stem {
+        if let Some(p) = candidates.iter().find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.to_lowercase() == *st)
+        }) {
+            return Some(p.clone());
+        }
+    }
+    for base in ["cover", "folder"] {
+        if let Some(p) = candidates.iter().find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.to_lowercase() == base)
+        }) {
+            return Some(p.clone());
+        }
+    }
+    None
 }
 
 pub fn is_supported_audio_file(path: &Path) -> bool {
@@ -746,4 +898,97 @@ mod tests {
         assert_ne!(a.to_string_lossy(), b.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn v199_extracts_embedded_cover_front_and_other_fallback() {
+        use lofty::picture::{MimeType, Picture, PictureType};
+
+        let dir = make_temp_dir("cover_extract");
+        let wav_other = dir.join("OtherOnly.wav");
+        write_minimal_wav(&wav_other);
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-data".to_vec();
+        let mut tag_other = Tag::new(TagType::Id3v2);
+        tag_other.push_picture(
+            Picture::new_unchecked(PictureType::Other, Some(MimeType::Unknown("".into())), None, png_bytes.clone()),
+        );
+        tag_other
+            .save_to_path(&wav_other, lofty::config::WriteOptions::default())
+            .unwrap();
+
+        let (bytes, ext) = LocalProvider::extract_cover_art(&wav_other).expect("fallback Other");
+        assert_eq!(bytes, png_bytes);
+        assert_eq!(ext, "png");
+
+        // CoverFront must take precedence over Other.
+        let wav_both = dir.join("Both.wav");
+        write_minimal_wav(&wav_both);
+        let jpg_bytes = b"\xff\xd8\xff\xe0fake-jpeg".to_vec();
+        let mut tag_both = Tag::new(TagType::Id3v2);
+        tag_both.push_picture(
+            Picture::new_unchecked(PictureType::Other, Some(MimeType::Png), None, png_bytes),
+        );
+        tag_both.push_picture(
+            Picture::new_unchecked(PictureType::CoverFront, Some(MimeType::Jpeg), None, jpg_bytes.clone()),
+        );
+        tag_both
+            .save_to_path(&wav_both, lofty::config::WriteOptions::default())
+            .unwrap();
+
+        let (bytes2, ext2) = LocalProvider::extract_cover_art(&wav_both).expect("CoverFront wins");
+        assert_eq!(bytes2, jpg_bytes);
+        assert_eq!(ext2, "jpg");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v199_file_url_percent_encodes_unicode_and_spaces() {
+        let p = Path::new("/home/user/Music/陈奕迅 月球上的人.jpg");
+        let url = path_to_file_url(p);
+        assert!(url.starts_with("file:///home/user/Music/"), "got: {}", url);
+        assert!(!url.contains(' '), "spaces must be percent-encoded: {}", url);
+        assert!(url.contains("%20"), "expected %20 in: {}", url);
+        assert!(url.is_ascii(), "non-ASCII must be percent-encoded: {}", url);
+        assert!(url.ends_with(".jpg"));
+    }
+
+    #[test]
+    fn v199_materialize_cover_art_writes_cache_and_falls_back_to_sidecar() {
+        use lofty::picture::{MimeType, Picture, PictureType};
+
+        let dir = make_temp_dir("materialize");
+        let covers_dir = dir.join("covers");
+
+        // Embedded cover -> extracted into covers_dir as cover_<hash>.jpg with valid file:// URI.
+        let wav_emb = dir.join("陈奕迅-月球上的人.wav");
+        write_minimal_wav(&wav_emb);
+        let jpg_bytes = b"\xff\xd8\xff\xe0cover-data".to_vec();
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.push_picture(
+            Picture::new_unchecked(PictureType::CoverFront, Some(MimeType::Jpeg), None, jpg_bytes.clone()),
+        );
+        tag.save_to_path(&wav_emb, lofty::config::WriteOptions::default())
+            .unwrap();
+
+        let url = LocalProvider::materialize_cover_art_url(&wav_emb, &covers_dir)
+            .expect("should materialize embedded cover");
+        assert!(url.starts_with("file:///"));
+        assert!(url.ends_with(".jpg"));
+        let files: Vec<_> = std::fs::read_dir(&covers_dir).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(files[0].path()).unwrap(), jpg_bytes);
+
+        // No embedded cover -> falls back to sidecar cover.png.
+        let wav_no_emb = dir.join("NoCover.wav");
+        write_minimal_wav(&wav_no_emb);
+        let sidecar = dir.join("cover.png");
+        std::fs::write(&sidecar, b"png").unwrap();
+        let url_sc = LocalProvider::materialize_cover_art_url(&wav_no_emb, &covers_dir)
+            .expect("should find sidecar cover");
+        assert!(url_sc.starts_with("file:///"));
+        assert!(url_sc.ends_with("/cover.png"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

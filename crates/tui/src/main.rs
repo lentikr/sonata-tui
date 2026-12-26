@@ -2654,6 +2654,10 @@ fn play_track_with_direction(
                 let _ = tx_play.send(BgEvent::Error(format!("本地文件不存在：{}", raw_path)));
                 return;
             }
+            if track.cover_url.is_none() {
+                let covers_dir = c_audio.root().join("covers");
+                track.cover_url = LocalProvider::materialize_cover_art_url(&pb, &covers_dir);
+            }
             (pb, format!("正在播放 [本地音乐] {}", track.title))
         } else if let Some(cached_path) = c_audio.existing_audio_path(track.provider, &track.id) {
             (cached_path, format!("正在播放 [缓存] {}", track.title))

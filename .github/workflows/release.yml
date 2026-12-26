@@ -40,20 +40,19 @@ jobs:
       - name: Build release binary
         run: cargo build -p sonata-tui --release
 
-      - name: Package Linux archives
+      - name: Prepare bare Linux executable
         run: |
-          mkdir -p dist/stage
-          cp target/release/sonata-tui README.md LICENSE dist/stage/
-          tar -czf dist/sonata-tui-linux-x86_64.tar.gz -C dist/stage sonata-tui README.md LICENSE
-          (cd dist/stage && zip -9 ../sonata-tui.zip sonata-tui README.md LICENSE)
+          TAG="${{ github.ref_name }}"
+          [[ "$TAG" == v* ]] || TAG="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          mkdir -p dist
+          cp target/release/sonata-tui "dist/sonata-tui-${TAG}"
+          chmod +x "dist/sonata-tui-${TAG}"
 
-      - name: Upload Linux artifacts
+      - name: Upload Linux artifact
         uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64
-          path: |
-            dist/sonata-tui-linux-x86_64.tar.gz
-            dist/sonata-tui.zip
+          path: dist/sonata-tui-*
 
   build-windows:
     name: Build Windows x86_64 (mingw)
@@ -71,7 +70,7 @@ jobs:
           git checkout -q FETCH_HEAD
 
       - name: Install MinGW cross-compiler
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
 
       - name: Install Rust toolchain with Windows target
         uses: dtolnay/rust-toolchain@stable
@@ -84,17 +83,18 @@ jobs:
       - name: Build Windows release binary
         run: cargo build -p sonata-tui --release --target x86_64-pc-windows-gnu
 
-      - name: Package Windows archive
+      - name: Prepare bare Windows executable
         run: |
-          mkdir -p dist/stage
-          cp target/x86_64-pc-windows-gnu/release/sonata-tui.exe README.md LICENSE dist/stage/
-          (cd dist/stage && zip -9 ../sonata-tui-windows-x86_64.zip sonata-tui.exe README.md LICENSE)
+          TAG="${{ github.ref_name }}"
+          [[ "$TAG" == v* ]] || TAG="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          mkdir -p dist
+          cp target/x86_64-pc-windows-gnu/release/sonata-tui.exe "dist/sonata-tui-${TAG}.exe"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7
         with:
           name: windows-x86_64
-          path: dist/sonata-tui-windows-x86_64.zip
+          path: dist/sonata-tui-*.exe
 
   publish-release:
     name: Publish GitHub Release
@@ -113,6 +113,4 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/sonata-tui-linux-x86_64.tar.gz
-            dist/sonata-tui.zip
-            dist/sonata-tui-windows-x86_64.zip
+            dist/sonata-tui-*

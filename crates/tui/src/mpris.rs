@@ -161,6 +161,7 @@ mod imp {
                         tokio::pin!(task);
 
                         let mut last_track_id = String::new();
+                        let mut last_art_url: Option<String> = None;
                         let mut last_status = PlaybackStatus::Stopped;
                         let mut last_vol = -1.0f64;
 
@@ -182,8 +183,9 @@ mod imp {
                                         PlaybackStatus::Stopped
                                     };
 
-                                    if st.track_id != last_track_id {
+                                    if st.track_id != last_track_id || st.art_url != last_art_url {
                                         last_track_id = st.track_id.clone();
+                                        last_art_url = st.art_url.clone();
                                         let meta = build_metadata(&st);
                                         let _ = player.set_metadata(meta).await;
                                     }
@@ -262,6 +264,25 @@ mod imp {
             };
             let meta2 = build_metadata(&st_with_art);
             assert_eq!(meta2.art_url(), Some("https://example.com/cover.jpg".to_string()));
+        }
+
+        #[test]
+        fn v199_build_metadata_sets_local_file_art_url() {
+            let st = MprisState {
+                has_track: true,
+                track_id: "local_test".into(),
+                title: "月球上的人".into(),
+                artists: vec!["陈奕迅".into()],
+                album: "Listen To Eason Chan".into(),
+                art_url: Some("file:///tmp/covers/cover_0123456789abcdef.jpg".into()),
+                duration_ms: 229_000,
+                ..Default::default()
+            };
+            let meta = build_metadata(&st);
+            assert_eq!(
+                meta.art_url(),
+                Some("file:///tmp/covers/cover_0123456789abcdef.jpg".to_string())
+            );
         }
     }
 }
