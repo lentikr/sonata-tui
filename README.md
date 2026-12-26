@@ -28,7 +28,7 @@
 
 ---
 
-本次修改的复现步骤、实机试听和日志字段见 [工程审查与试听指南](docs/engineering-review.md)。
+更新记录见 [CHANGELOG.md](CHANGELOG.md)；音频引擎复现步骤、实机试听与 `SONATA_AUDIO_LOG` 诊断字段见 [工程审查与试听指南](docs/engineering-review.md)。
 
 ## 核心特性
 
@@ -49,30 +49,30 @@
 - **Yazi 风格多选与统一操作**：主列表、侧边栏、搜索（`Ctrl+f`）、队列（`l`）统一支持 `m` 开关多选、`Space` 勾选并下移（不误触暂停）、`*` 收藏、`a` 加入歌单（歌单/专辑支持异步拉取曲目并去重）。
 - **四档响应式布局与 `Tab` 抽屉**：宽屏三栏（侧边栏 + 主列表 + 歌词）→ 中屏自动收起侧边栏 → 窄屏仅保留主列表 → 极小窗口友好提示；侧边栏自动隐藏时按 `Tab` 呼出/收起悬浮抽屉。
 - **内置纯 Rust 多选 TUI 文件夹选择器**：设置（`;`）中按 `a` 打开，支持在 Fedora Wayland、SSH 与 Windows 下直接浏览、多选并批量导入本地音乐目录。
-- **桌面集成**：Linux 支持 MPRIS D-Bus 媒体控制（含封面开关），支持跟随 **Noctalia v5** 与 GTK / Pywal / Qt6CT / Matugen 配色主题动态热切换。
+- **桌面集成**：Linux 支持 MPRIS D-Bus 媒体控制（支持在线封面及本地内嵌/同目录封面 `file://` 上报，带 `[g]` 开关），支持跟随 **Noctalia v5** 与 GTK / Pywal / Qt6CT / Matugen 配色主题动态热切换。
 
 ---
 
 ## 安装与构建
 
-### 1. 下载预编译发布包
+### 1. 下载预编译可执行文件
 
-前往 [Releases](https://github.com/lentikr/sonata-tui/releases) 下载对应平台的压缩包：
+前往 [Releases](https://github.com/lentikr/sonata-tui/releases) 直接下载对应平台的**单文件可执行程序**（无需解压）：
 
-- **Linux x86_64**：`sonata-tui-linux-x86_64.tar.gz` 或 `sonata-tui.zip`
-- **Windows x86_64**：`sonata-tui-windows-x86_64.zip`
+- **Linux x86_64**：`sonata-tui-v2.0.0-linux-x86_64`
+- **Windows x86_64**：`sonata-tui-v2.0.0-windows-x86_64.exe`
 
-解压后直接运行：
+赋予执行权限后即可运行（也可移动到 `PATH` 目录中全局调用）：
 
 ```bash
 # Linux
-tar -xzf sonata-tui-linux-x86_64.tar.gz
-./sonata-tui
+chmod +x sonata-tui-v2.0.0-linux-x86_64
+./sonata-tui-v2.0.0-linux-x86_64
 ```
 
 ```powershell
 # Windows
-.\sonata-tui.exe
+.\sonata-tui-v2.0.0-windows-x86_64.exe
 ```
 
 ### 2. 从源码构建
@@ -81,7 +81,7 @@ tar -xzf sonata-tui-linux-x86_64.tar.gz
 
 ```bash
 # 运行全部单元测试
-cargo test --workspace
+cargo test --workspace --locked
 
 # 构建 Linux 正式版
 cargo build -p sonata-tui --release
@@ -156,9 +156,9 @@ cargo build -p sonata-tui --release --target x86_64-pc-windows-gnu
 
 | 按键 | 功能 |
 | --- | --- |
-| `t` / `i` / `g` / `f` | 切换主题 / 图标模式（NF ↔ Unicode） / MPRIS 封面 / 跨源自动回退 |
+| `t` / `i` / `g` / `f` / `v` | 切换主题 / 图标模式（NF ↔ Unicode） / MPRIS 封面 / 跨源自动回退 / 酷狗VIP领 |
 | `←` / `→` | 调整本地音频缓存上限 |
-| `x` | 清空音频与歌词缓存 |
+| `x` | 清理缓存（清空音频与歌词缓存） |
 | `a` | 打开内置多选 TUI 文件夹选择器 |
 | `d` / `r` | 移除选中目录 / 立即重新扫描全部本地目录 |
 | 选择器内 `↑`/`↓` · `Enter` · `Backspace` | 移动 · 进入子目录 · 返回上级目录 |
@@ -194,6 +194,8 @@ output_path = "~/.config/sonata-tui/noctalia-colors.json"
   - 包含会话配置、设备标识、自定义「歌单」与播放进度；所有运行时文件均已列入 `.gitignore`。
 - **本地音乐目录**：程序**不会**默认自动扫描 `~/Music`。请按 `;` 打开设置，按 `a` 通过文件夹选择器手动添加目录并扫描。
 - **歌词优先级**：严格优先读取同目录同名 UTF-8 `.lrc` 文件，若不存在再读取音频内嵌歌词标签。
+- **本地封面（MPRIS）**：自动提取内嵌封面（优先 `CoverFront`，缺失时回退至首张图片）缓存到 `<cache>/covers/`，无内嵌封面时回退至同目录 `<文件名>.*` / `cover.*` / `folder.*`，并以 RFC 3986 编码的 `file://` URI 上报给 MPRIS。
+- **音频诊断日志**：默认关闭；需要排查偶发短顿时可设置环境变量 `SONATA_AUDIO_LOG=/path/to/sonata-audio.log`（不记录歌名、URL、路径或账号信息）。
 - **支持的纯 Rust 解码格式**：`mp3` / `mpa`、`flac`、`aac`、`alac`、`ogg` / `vorbis`、`wav`、`aiff`、`caf`、`isomp4` (`m4a`)、`mkv`、`pcm` / `adpcm`。*（注：暂未包含 `symphonia-opus` 解码。）*
 
 ---
