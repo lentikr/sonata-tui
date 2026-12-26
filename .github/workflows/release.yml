@@ -104,13 +104,61 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository for CHANGELOG (SHA-1 & SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git init -q .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git -c "http.${{ github.server_url }}/.extraheader=$AUTH_HEADER" \
+            fetch --depth 1 origin "${{ github.ref }}"
+          git checkout -q FETCH_HEAD
+
+      - name: Extract release notes from CHANGELOG.md
+        id: changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - << 'PY'
+          import os, re, pathlib
+          tag = os.environ.get("TAG", "")
+          ver = tag[1:] if tag.startswith("v") else tag
+          cl_path = pathlib.Path("CHANGELOG.md")
+          out_path = pathlib.Path("release_notes.md")
+          found = False
+          if cl_path.is_file() and ver:
+              text = cl_path.read_text(encoding="utf-8")
+              pattern = re.compile(rf"^##\s+\[{re.escape(ver)}\][^\n]*\n", re.MULTILINE)
+              m = pattern.search(text)
+              if m:
+                  rest = text[m.end():]
+                  next_hdr = re.search(r"^##\s+", rest, re.MULTILINE)
+                  body = (rest[:next_hdr.start()] if next_hdr else rest).strip()
+                  if body:
+                      out_path.write_text(body + "\n", encoding="utf-8")
+                      found = True
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"found={'true' if found else 'false'}\n")
+          print(f"CHANGELOG match for {tag} ({ver}): {found}")
+          PY
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      - name: Create or update GitHub Release
+      - name: Create or update GitHub Release (from CHANGELOG.md)
+        if: steps.changelog.outputs.found == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          body_path: release_notes.md
+          files: |
+            dist/sonata-tui-*
+
+      - name: Create or update GitHub Release (fallback generated notes)
+        if: steps.changelog.outputs.found != 'true'
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
